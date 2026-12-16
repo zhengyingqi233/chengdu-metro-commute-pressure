@@ -138,17 +138,27 @@ def main() -> None:
 
     with st.sidebar:
         st.header("筛选")
-        route_labels = {
-            str(row.route_id): f"{row.route_short_name} · {row.route_long_name}"
-            for row in routes.itertuples(index=False)
+        # 按线路名称筛选：1 号线在数据源里分成两个分支（route_id 不同），对乘客仍是同一条线。
+        route_name_by_id = {
+            str(k): str(v)
+            for k, v in routes.set_index("route_id")["route_short_name"].to_dict().items()
         }
-        selected_labels = st.multiselect(
-            "线路",
-            options=list(route_labels.values()),
-            default=list(route_labels.values()),
+        line_names = (
+            routes.sort_values("route_sort")["route_short_name"]
+            .astype(str)
+            .drop_duplicates()
+            .tolist()
         )
-        label_to_id = {label: route_id for route_id, label in route_labels.items()}
-        selected_route_ids = {label_to_id[label] for label in selected_labels}
+        selected_lines = st.multiselect(
+            "线路（一条线包含全部支线）",
+            options=line_names,
+            default=line_names,
+            help="1 号线有两条支线，数据里是两个 route_id，这里合并成一条线路选择。",
+        )
+        selected_line_set = set(selected_lines)
+        selected_route_ids = {
+            route_id for route_id, name in route_name_by_id.items() if name in selected_line_set
+        }
         gap_m = st.slider(
             "覆盖缺口阈值（米）",
             min_value=800,
@@ -174,8 +184,26 @@ def main() -> None:
         st.stop()
 
     one_way = one_way.copy()
+    # 共线区段（如 18/19 号线）在数据里每条线各有一行，按无序站对作为物理区间去重。
+    one_way["pair_key"] = [
+        tuple(sorted((str(a), str(b))))
+        for a, b in zip(one_way["from_stop"], one_way["to_stop"])
+    ]
     one_way["is_gap"] = one_way["distance_m"] >= gap_m
-    gaps = one_way[one_way["is_gap"]].sort_values("distance_m", ascending=False)
+    gap_raw = one_way[one_way["is_gap"]].sort_values("distance_m", ascending=False)
+    gaps = (
+        gap_raw.groupby("pair_key", sort=False)
+        .agg(
+            线路=("route_short_name", lambda s: " / ".join(sorted(set(map(str, s))))),
+            起点站=("from_stop", "first"),
+            终点站=("to_stop", "first"),
+            站间距米=("distance_m", "first"),
+        )
+        .reset_index(drop=True)
+        .rename(columns={"站间距米": "站间距（米）"})
+    )
+    if not gaps.empty:
+        gaps["站间距（米）"] = gaps["站间距（米）"].round(0).astype(int)
 
     center_match = points[points["stop_name"] == CENTER_STOP_NAME]
     if center_match.empty:
@@ -192,10 +220,10 @@ def main() -> None:
 
     transfer_count = int(points["is_transfer"].sum())
     mean_gap = float(one_way["distance_m"].mean())
-    max_gap = float(one_way["distance_m"].max())
+    max_gap = float(gap_raw["distance_m"].max()) if not gap_raw.empty else 0.0
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("线路", f"{routes['route_id'].astype(str).isin(selected_route_ids).sum()} 条")
+    c1.metric("线路", f"{len(selected_lines)} 条")
     c2.metric("站点（去重）", f"{len(points)} 座")
     c3.metric("换乘站", f"{transfer_count} 座")
     c4.metric("平均站间距", f"{mean_gap / 1000:.2f} 公里")
@@ -268,9 +296,15 @@ def main() -> None:
         .round(2)
         .rename("平均站间距（公里）")
     )
+    # 按线路名称汇总去重站点数，避免 1 号线两个分支各算一次。
+    line_names_per_stop = (
+        stops["line_names"].fillna("").astype(str).str.split("|").explode().reset_index(drop=True)
+    )
     counts = (
-        routes[routes["route_id"].astype(str).isin(selected_route_ids)]
-        .set_index("route_short_name")["stop_count"]
+        stops.assign(line_name=line_names_per_stop)
+        .loc[lambda frame: frame["line_name"].isin(selected_lines)]
+        .groupby("line_name")["stop_name"]
+        .nunique()
         .rename("站点数")
     )
     with left:
@@ -283,25 +317,25 @@ def main() -> None:
         st.caption("站点多不代表覆盖均匀，要和左图的站间距一起看。")
 
     st.markdown("### 通勤覆盖缺口")
+    dedupe_note = (
+        f"原始记录 {len(gap_raw)} 段，按物理区间合并共线重复后为 {len(gaps)} 段。"
+        if len(gap_raw) != len(gaps)
+        else "同一物理区间只计一次。"
+    )
+    gap_sentence = (
+        f"当前阈值 **{gap_m} 米**。筛选范围内共有 **{len(gaps)}** 个相邻站区间超过该距离，"
+        f"最长一段 **{max_gap / 1000:.2f} 公里**。{dedupe_note}"
+        if len(gaps)
+        else f"当前阈值 **{gap_m} 米**，筛选范围内没有超过该距离的相邻站区间。{dedupe_note}"
+    )
     st.write(
-        f"当前阈值 **{gap_m} 米**。筛选范围内共有 **{len(gaps)}** 段相邻站超过该距离，"
-        f"最长一段 **{max_gap / 1000:.2f} 公里**。"
-        "这些区段是线网几何上的覆盖偏弱处：住在两站之间的人，走到车站的时间更长。"
+        gap_sentence
+        + "这些区段是线网几何上的覆盖偏弱处：住在两站之间的人，走到车站的时间更长。"
     )
     if gaps.empty:
         st.success("按当前阈值，筛选线路上没有超距区段。可以把阈值调低再看。")
     else:
-        show_gaps = gaps[
-            ["route_short_name", "from_stop", "to_stop", "distance_m"]
-        ].rename(
-            columns={
-                "route_short_name": "线路",
-                "from_stop": "起点站",
-                "to_stop": "终点站",
-                "distance_m": "站间距（米）",
-            }
-        )
-        st.dataframe(show_gaps, use_container_width=True, hide_index=True)
+        st.dataframe(gaps, use_container_width=True, hide_index=True)
 
     st.markdown("### 圈层覆盖")
     st.caption(center_note + "。远郊若同时站间距偏大，通勤对地铁的依赖会更依赖接驳。")
@@ -338,9 +372,10 @@ def main() -> None:
         st.markdown(
             """
 - **站点**：按站名去重。同一站在不同线路上的坐标取平均。
-- **换乘站**：站名出现在两条及以上线路，或数据源标记为换乘。
-- **站间距**：相邻站的球面距离，只计算每个线路的一个行车方向。
-- **覆盖缺口**：站间距大于侧边栏阈值的区间。阈值可以在课堂上改，方便对比核心区和市域快线。
+- **线路**：按线路名称计数，1 号线的两个分支合并为一条线，共 17 条。
+- **换乘站**：站名出现在两条及以上线路（按线路名称去重，同一线路的支线不算换乘）。
+- **站间距**：相邻站的球面距离，只计算每个线路的一个行车方向；多线共线区段按物理区间去重后统计。
+- **覆盖缺口**：站间距大于侧边栏阈值的区间，共线重复只计一次。阈值可以在课堂上改，方便对比核心区和市域快线。
 - **圈层**：以天府广场为参照，分核心、近郊、远郊。这是空间分组，不是行政区。
 - **数据边界**：来自线网公开接口或 GTFS，描述车站在哪里、站与站有多远，不包含客流、限流和列车满载率。
             """

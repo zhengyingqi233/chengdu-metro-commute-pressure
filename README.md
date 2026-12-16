@@ -45,17 +45,26 @@
 
 ## 运行步骤
 
-需要 Python 3.10 及以上。在项目目录打开 PowerShell：
+需要 Python 3.10 及以上。仓库里已经带有 `data/` 的 CSV，课堂演示不必重新联网抓取。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python spider.py
 streamlit run app.py
 ```
 
-浏览器打开终端里给出的本地地址（一般是 http://localhost:8501）。
+浏览器打开终端里给出的本地地址（一般是 http://localhost:8501）。需要更新线网时才执行 `python spider.py`（会覆盖 `data/` 里的 CSV，运行前先备份）。
+
+### 在线演示注意
+
+Streamlit Community Cloud 免费实例长时间无人访问会休眠。打开页面若显示 `Zzzz`，点 **“Yes, get this app back up!”**，等约 30–60 秒即可恢复。展示前 10–15 分钟先打开唤醒，并保持标签页不要关闭。
+
+### 默认口径（全选线路、阈值 2000 米）
+
+- 线路 **17 条**：1 号线在数据源里分成两个分支（两个 `route_id`），页面按线路名称合并为一条。
+- 站点 365 座、换乘站 82 座、平均站间距 1.59 公里。
+- 覆盖缺口 **61 段**：原始区间记录 65 行，其中 18/19 号线共线 4 段按物理区间合并，只计一次。
 
 页面可以：
 
