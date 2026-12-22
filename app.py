@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
@@ -470,7 +471,37 @@ def main() -> None:
             )
     with left:
         st.markdown("### 各线路平均站间距")
-        st.bar_chart(spacing)
+        # 用分组柱（并排）而不是 st.bar_chart：后者会把两个口径叠加成一根柱，
+        # 让 18/19 号线的共线区间看起来像两倍长度。
+        spacing_long = (
+            spacing.reset_index()
+            .melt(id_vars="线路", var_name="口径", value_name="平均站间距（公里）")
+            .dropna(subset=["平均站间距（公里）"])
+        )
+        spacing_order = spacing.index.tolist()
+        spacing_chart = (
+            alt.Chart(spacing_long)
+            .mark_bar()
+            .encode(
+                x=alt.X("线路:N", sort=spacing_order, axis=alt.Axis(labelAngle=-60, title=None)),
+                xOffset=alt.XOffset(
+                    "口径:N", sort=["自身区间（公里）", "含共线区间（公里）"]
+                ),
+                y=alt.Y("平均站间距（公里）:Q", title="平均站间距（公里）"),
+                color=alt.Color(
+                    "口径:N",
+                    title="",
+                    scale=alt.Scale(
+                        domain=["自身区间（公里）", "含共线区间（公里）"],
+                        range=["#9ecae1", "#08519c"],
+                    ),
+                    legend=alt.Legend(orient="bottom"),
+                ),
+                tooltip=["线路:N", "口径:N", "平均站间距（公里）:Q"],
+            )
+            .properties(height=300)
+        )
+        st.altair_chart(spacing_chart, use_container_width=True)
         st.caption(
             "「自身区间」只统计仅属于该线的物理区间，「含共线区间」把与其他线共用的区间也算进来。"
             "分类按全量线网计算，侧边栏只决定显示哪些线。"
