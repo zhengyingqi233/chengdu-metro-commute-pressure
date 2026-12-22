@@ -43,7 +43,8 @@
 | `segments.csv` | 相邻站及球面距离（米）。末尾的 `pair_key` 把两端站名排序后拼在一起，用来识别同一物理区间。`from_stop` 与 `to_stop` 相同的自环已去掉 |
 | `feed_info.csv` | 本次实际使用的来源 URL。数据快照时间以其中的 `fetched_at` 为准 |
 | `line_meta.csv` | 官网首页线路元数据：`route_short_name`、`open_year`、`official_length_km`、`stations_official`、原文、来源 URL、抓取时间；共 16 条线，官网首页未列 S3(资阳)线 |
-| `daily_ridership.csv` | 官方每日客流：`date`、`weekday`、`metro_ridership_wan`、`suburban_rail_wan`、`tram_wan`、`network_total_wan`、`source`、`source_url`、`fetched_at`、`raw_text` |
+| `daily_ridership.csv` | 官方每日客流：`date`、`weekday`、`metro_ridership_wan`、`suburban_rail_wan`、`tram_wan`、`network_total_wan`、`source`、`source_url`、`fetched_at`、`raw_text`；当前 6 天（2026-12-16 至 12-21） |
+| `official_reference.csv` | 官方公开的平均 / 峰值客流参考：`indicator`、`value_text`、`value_num`、`unit`、`period`、`scope`、`source_title`、`source_url`、`fetched_at`、`raw_text`；共 16 条指标 |
 
 线网表（`stops`、`routes`、`stop_times`、`segments`）描述几何结构，不含客流、限流和满载率；`daily_ridership.csv` 只有官方每日总量，没有分线客流。
 
@@ -69,14 +70,18 @@
 
 ## 官方客流与线路元数据
 
-`demand_spider.py` 只抓两个官方公开页面，数字不写死，产出 `data/line_meta.csv` 与 `data/daily_ridership.csv`：
+`demand_spider.py` 只抓官方 / 权威公开页面，数字全部从页面正文解析、不写死，产出 `data/line_meta.csv`、`data/daily_ridership.csv` 与 `data/official_reference.csv`：
 
 1. **成都轨道集团官网首页** `https://www.chengdurail.com/`：每日客流数值与日期，以及各线路的开通年、官方里程、官方车站数和原文。
-2. **官方微博 @成都地铁 的新浪移动端公开镜像页** `https://www.sina.cn/media/2384889627`：置顶的「#成都地铁昨日客流#」帖文，解析地铁客运量、市域（郊）铁路客运量、有轨电车客运量。
+2. **官方微博 @成都地铁 的新浪移动端公开镜像页** `https://www.sina.cn/media/2384889627`：置顶的「#成都地铁昨日客流#」帖文。
+3. **官方微博 @成都地铁运营 的新浪移动端公开镜像页** `https://www.sina.cn/media/3170665862`：每天 7:00 的「#早安成都#」客流帖，和前一个账号合并后把逐日样本从 4 天回溯到 6 天（2026-12-16 至 12-21）。
+4. **官方公开文章 / 报道 / 历史帖**：成都轨道集团官网《180亿!重磅发布!》《2026暑运收官》《国庆假期热力图》、四川省国资委转载的四川日报报道（2025 年日均 615 万）、官方微博 2025-12-31 历史峰值帖，解析出 `official_reference.csv` 的 16 条平均 / 峰值指标。
 
 口径关系：线网合计 = 地铁客运量 + 市域（郊）铁路客运量 + 有轨电车客运量。以 2026-12-21 为例，官网「每日客流」678.11 万 = 地铁 671.66 万 + 市域铁路 2.99 万 + 有轨电车 3.46 万，两个官方来源可以互相校验。
 
-`daily_ridership.csv` 每次运行按日期合并，每天运行一次会多累积一天；当前样本仅从 2026-12-18 开始，天数较短，不能代表长期趋势。分线每日客流官方没有公开接口，主页面不使用第三方分线数据；如果 `data/` 里出现 `line_ridership_supplement.csv` 或 `ridership.csv`，页面只会放进折叠的「第三方整理数据（非官方爬取，仅参考）」区，不进入主图和结论。
+**平均数据（页面直接用逐日表计算，随累积天数更新）**：6 天样本日均线网客流 636.18 万，其中工作日日均 694.45 万、周末日均 519.63 万，工作日比周末高 174.82 万。官方公开的参考均值：2025 年日均 615 万；2026 年暑运日均 644.25 万、周末日均 496.14 万；2026 年国庆假期日均 586.45 万；截至 2026 年 10 月累计 180 亿人次时点日均近 650 万；单日历史峰值 2025-12-31 为 1003.09 万（地铁 991.20 + 市域铁路 5.93 + 有轨电车 5.96）。不同统计期口径不同，只作量级对照。
+
+**为什么不能完整回溯**：官方网页只有当天值，两个新浪镜像页只保留最近约 100 条帖文、没有翻页接口（`?page=2` 返回同一页），微信/微博接口需要登录，Wayback 快照在当前网络不可达。因此脚本能稳定回溯到镜像页保留的最早几天（本次 12-16），更早的逐日值无法脚本化补齐；`daily_ridership.csv` 每次运行按日期合并，每天运行一次就会多累积一天。分线每日客流官方没有公开接口，主页面不使用第三方分线数据；如果 `data/` 里出现 `line_ridership_supplement.csv` 或 `ridership.csv`，页面只会放进折叠的「第三方整理数据（非官方爬取，仅参考）」区，不进入主图和结论。
 
 ## 运行步骤
 
@@ -103,8 +108,8 @@ Streamlit Community Cloud 免费实例长时间无人访问会休眠。打开页
 - 查看各线路「自身区间 / 含共线区间」平均站间距与站点规模；
 - 调整「覆盖缺口阈值」，查看缺口明细和核心区 / 近郊 / 远郊的站点分布；
 - 查看官方口径对照（官方里程、官方站数 vs 本项目弦长与已开通站数）和线网扩张时间轴；
-- 查看官方每日客流（地铁客运量、线网合计、明细表，逐日累积）；
-- 选择参照站查看换乘次数可达性（需 ≥2 次换乘的站点表和分布）；
+- 查看官方每日客流（6 天逐日表、地铁客运量 / 线网合计图、样本日均 / 工作日日均 / 周末日均），以及官方公开的平均客流参考表（`official_reference.csv`）；
+- 选择参照站查看换乘次数可达性（0 / 1 / ≥2 次换乘分布柱状图、需 ≥2 次换乘的站点表，地图悬停也能看到到天府广场的换乘次数）；
 - 查看 900 米内跨线异名的近邻站对（出闸换乘或步行接驳断点）。
 
 若课堂网络不能访问数据源，只要 `data/` 里已有上次抓取的 CSV，仍可直接运行 `streamlit run app.py`。需要更新线网时再执行 `python spider.py`。
@@ -120,7 +125,7 @@ Streamlit Community Cloud 免费实例长时间无人访问会休眠。打开页
 
 ```text
 spider.py           线网抓取与 CSV 导出
-demand_spider.py    官网线路元数据与官方每日客流抓取
+demand_spider.py    官网 / 官方微博线路元数据、每日客流与平均客流参考抓取
 app.py              Streamlit 可视化
 requirements.txt    依赖
 data/               爬虫生成的 CSV

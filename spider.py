@@ -542,7 +542,8 @@ def parse_amap_payload(payload: dict, source_url: str) -> dict[str, pd.DataFrame
                 "note": (
                     "先检索了 TransitFeeds API 与 Mobility Database 目录，未获得成都地铁 GTFS 包。"
                     "当前 CSV 由上述 URL 实时返回的 JSON 解析得到，不是手写静态数据。"
-                    "站间距反映线网覆盖结构，不是官方客流。"
+                    "站间距反映线网覆盖结构，不含分线客流；"
+                    "官方每日总客流与平均数据见「官方每日客流」模块（由 demand_spider.py 抓取）。"
                 ),
             }
         ]

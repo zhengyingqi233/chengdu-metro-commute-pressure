@@ -54,7 +54,7 @@ def load_tables() -> dict[str, pd.DataFrame]:
     for name in required:
         tables[name.replace(".csv", "")] = pd.read_csv(DATA_DIR / name, encoding="utf-8-sig")
     # 官方线路元数据与每日客流由 demand_spider.py 生成，缺失时跳过对应模块，不影响线网地图。
-    for name in ["line_meta.csv", "daily_ridership.csv"]:
+    for name in ["line_meta.csv", "daily_ridership.csv", "official_reference.csv"]:
         path = DATA_DIR / name
         if path.exists():
             tables[name.replace(".csv", "")] = pd.read_csv(path, encoding="utf-8-sig")
@@ -253,6 +253,7 @@ def main() -> None:
     feed = tables["feed_info"].iloc[0]
     line_meta = tables.get("line_meta")
     daily = tables.get("daily_ridership")
+    reference = tables.get("official_reference")
 
     with st.sidebar:
         st.header("筛选")
@@ -690,6 +691,22 @@ def main() -> None:
         fetched_latest = str(latest.get("fetched_at", ""))[:16].replace("T", " ")
         c4.metric("最近抓取时间", fetched_latest if fetched_latest else "—")
 
+        total_series = flow["network_total_filled_wan"]
+        is_weekend = flow["weekday"].isin(["周六", "周日"])
+        sample_avg = total_series.mean()
+        weekday_avg = total_series[~is_weekend].mean()
+        weekend_avg = total_series[is_weekend].mean()
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("样本日均线网客流", f"{sample_avg:.2f} 万" if pd.notna(sample_avg) else "—")
+        a2.metric("工作日日均", f"{weekday_avg:.2f} 万" if pd.notna(weekday_avg) else "—")
+        a3.metric("周末日均", f"{weekend_avg:.2f} 万" if pd.notna(weekend_avg) else "—")
+        a4.metric(
+            "工作日较周末日均",
+            f"{weekday_avg - weekend_avg:.2f} 万"
+            if pd.notna(weekday_avg) and pd.notna(weekend_avg)
+            else "—",
+        )
+
         chart_flow = flow.set_index("date")[
             ["metro_ridership_wan", "network_total_filled_wan"]
         ].rename(
@@ -720,9 +737,11 @@ def main() -> None:
             parts_text = ""
         st.caption(
             parts_text
-            + "数据来自成都轨道集团官网首页「每日客流」和官方微博 @成都地铁「昨日客流」，"
+            + "数据来自成都轨道集团官网首页「每日客流」和官方微博 @成都地铁 / @成都地铁运营 的昨日客流，"
             "由 demand_spider.py 抓取；脚本每运行一次按日期合并，会逐日累积。"
-            f"当前仅累积 {len(flow)} 天，样本较短，不能代表长期趋势。"
+            f"当前共 {len(flow)} 天（{flow['date'].min()} 至 {flow['date'].max()}），"
+            "两个官方镜像页当前只展示最近若干条帖文、没有翻页接口，脚本无法回溯更早的逐日值，"
+            "因此上方的日均只是这几天样本的平均，不代表全年。"
         )
         display_flow = flow[
             [
@@ -748,6 +767,28 @@ def main() -> None:
         for column in ["地铁客运量（万）", "市域铁路客运量（万）", "有轨电车客运量（万）", "线网合计（万）"]:
             display_flow[column] = pd.to_numeric(display_flow[column], errors="coerce").round(2)
         st.dataframe(display_flow, use_container_width=True, hide_index=True)
+
+        if reference is not None and not reference.empty:
+            st.markdown("#### 官方公开的平均客流参考（用于替代无法回溯的历史逐日数据）")
+            ref_show = reference[
+                ["indicator", "value_text", "unit", "period", "scope", "source_title", "source_url"]
+            ].rename(
+                columns={
+                    "indicator": "指标",
+                    "value_text": "数值",
+                    "unit": "单位",
+                    "period": "统计期",
+                    "scope": "范围",
+                    "source_title": "来源",
+                    "source_url": "来源链接",
+                }
+            )
+            st.dataframe(ref_show, use_container_width=True, hide_index=True, height=260)
+            st.caption(
+                "以上数字由 demand_spider.py 从成都轨道集团官网文章、四川省国资委转载的四川日报报道、"
+                "官方微博历史帖正文中解析，每条都带来源链接；统计期口径不同（全年 / 暑运 / 国庆 / 单日峰值），"
+                "只作量级对照，不与上方样本日均直接合并计算。"
+            )
 
     # ---------- 第三方整理数据：降级、不进入主图 ----------
     for candidate in ["line_ridership_supplement.csv", "ridership.csv"]:
@@ -789,6 +830,7 @@ def main() -> None:
         m1.metric("0 次（同线直达）", f"{int(distribution.iloc[0])} 座")
         m2.metric("1 次换乘", f"{int(distribution.iloc[1])} 座")
         m3.metric("≥2 次换乘", f"{int(distribution.iloc[2])} 座")
+        st.bar_chart(distribution, height=220)
         far_names = sorted(
             [name for name, value in reach.items() if value >= 2],
             key=lambda name: (-reach[name], name),
@@ -806,6 +848,7 @@ def main() -> None:
         )
         st.caption(
             f"到{hub_choice}需要 2 次及以上换乘的站点共 {len(far_df)} 座"
+            + "（地图上悬停站点可看到「到天府广场换乘次数」）。"
             + (
                 f"，约占全量站点的 {len(far_df) / len(lines_of_all) * 100:.0f}%。"
                 if lines_of_all
@@ -846,7 +889,8 @@ def main() -> None:
 - **覆盖缺口**：站间距大于侧边栏阈值的物理区间，共线重复只计一次。阈值可以在课堂上改，方便对比核心区和市域快线。
 - **圈层**：以天府广场为参照，分核心、近郊、远郊。这是空间分组，不是行政区。
 - **官方口径对照**：官方里程与车站数来自成都轨道集团官网首页线路介绍；本项目弦长为站间球面直线距离之和，会低于轨道里程；官方站数含暂缓/预留站，本项目只含已开通站。
-- **官方每日客流**：来自官网首页「每日客流」和官方微博 @成都地铁 的昨日客流，只含每日总量，不分线路；线网合计 = 地铁 + 市域（郊）铁路 + 有轨电车。
+- **官方每日客流**：来自官网首页「每日客流」和官方微博 @成都地铁 / @成都地铁运营 的昨日客流，只含每日总量，不分线路；线网合计 = 地铁 + 市域（郊）铁路 + 有轨电车。镜像页只保留最近若干条帖文，脚本合并两个官方账号后回溯到 2026-12-16，更早的逐日值无法脚本化补齐。
+- **平均数据**：样本日均 / 工作日日均 / 周末日均由上方逐日表直接计算；官方公开的全年、暑运、国庆日均与单日峰值来自 `demand_spider.py` 抓取的官网文章和报道（`data/official_reference.csv`），只作量级对照。
 - **换乘次数可达性**：站点—线路二部图上的 0-1 BFS，同线 0 次、换线 1 次，基于全量线网。
 - **近邻异名站对**：站名不同、不共享线路名称、直线距离 <900 米，可能是出闸换乘或步行接驳点，不是官方换乘站。
 - **数据边界**：线网数据来自公开接口或 GTFS，描述车站在哪里、站与站有多远；客流只有官方每日总量，不包含分线客流、限流和列车满载率。

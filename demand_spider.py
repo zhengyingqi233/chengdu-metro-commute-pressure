@@ -3,15 +3,19 @@
 
 只抓可复核的公开网页，不手写任何数字：
 1. 成都轨道集团官网首页：`每日客流`（当日值 + 日期）与各线路概况（开通年、官方里程、车站数）；
-2. 官方微博 @成都地铁 的新浪移动端公开镜像页：`#成都地铁昨日客流#` 帖文
-   （成都地铁客运量、市域（郊）铁路客运量、有轨电车客运量）。
+2. 官方微博 @成都地铁、@成都地铁运营 的新浪移动端公开镜像页：`#成都地铁昨日客流#` / `#早安成都#`
+   帖文（成都地铁客运量、市域（郊）铁路客运量、有轨电车客运量）；
+3. 成都轨道集团官网文章、四川日报报道、官方微博历史帖：官方公开的日均 / 假期 / 峰值客流，
+   写入 official_reference.csv 作为「平均数据」参考（每个数字都带来源 URL，解析不到就跳过）。
 
 输出（写到项目 data/，UTF-8 BOM，Excel 可直接打开）：
-- daily_ridership.csv   每日客运量（多次运行按日期合并，可逐日累积成时间序列）
-- line_meta.csv         线路官方口径（开通年、官方里程、官方车站数、原文）
-- raw/                  当次抓取的 HTML 原文快照，便于核对
+- daily_ridership.csv     每日客运量（多次运行按日期合并；镜像页只保留最近几天，多账号合并可多回溯几天）
+- line_meta.csv           线路官方口径（开通年、官方里程、官方车站数、原文）
+- official_reference.csv  官方公开的平均客流参考（日均、假期日均、单日峰值）
+- raw/                    当次抓取的 HTML 原文快照，便于核对
 
-说明：官方页面没有分线路每日客运量接口，分线路客流属第三方整理数据，不在本脚本抓取范围。
+说明：官方页面没有分线路每日客运量接口，也没有可连续翻页的历史逐日客流接口；
+分线路客流属第三方整理数据，不在本脚本抓取范围。
 所有请求带超时、重试，并记录来源 URL 与抓取时间；页面改版导致解析不到时只告警、不写假数据。
 """
 
@@ -34,7 +38,42 @@ DATA_DIR = BASE_DIR / "data"
 RAW_DIR = DATA_DIR / "raw"
 
 HOME_URL = "https://www.chengdurail.com/"
-WEIBO_MIRROR_URL = "https://www.sina.cn/media/2384889627"
+WEIBO_MIRROR_URL = "https://www.sina.cn/media/2384889627"          # 官方微博 @成都地铁
+WEIBO_MIRROR_OP_URL = "https://www.sina.cn/media/3170665862"       # 官方微博 @成都地铁运营（每日早安客流）
+
+# 官方公开文章 / 报道 / 历史帖：只用页面正文里的数字，解析不到就跳过，不在代码里写死数值。
+REFERENCE_PAGES = [
+    {
+        "key": "rail_180",
+        "url": "https://www.chengdurail.com/info/1151/138324.htm",
+        "title": "成都轨道集团官网《180亿!重磅发布!》",
+        "period": "截至 2026-10",
+    },
+    {
+        "key": "rail_summer",
+        "url": "https://www.chengdurail.com/info/1151/135424.htm",
+        "title": "成都轨道集团官网《2026暑运收官!成都地铁总客流近4亿人次!》",
+        "period": "2026 年暑运",
+    },
+    {
+        "key": "rail_national",
+        "url": "https://www.chengdurail.com/info/1151/137494.htm",
+        "title": "成都轨道集团官网《4105.16万人次!成都轨道交通国庆假期“热力图”出炉!》",
+        "period": "2026 年国庆假期",
+    },
+    {
+        "key": "gzw_2025_avg",
+        "url": "https://gzw.sc.gov.cn/scsgzw/CU230206/2025/12/16/57210e9bf81c4165bcf3ae3e0af03c78.shtml",
+        "title": "四川省国资委转载四川日报《成都轨道交通运营里程突破750公里》",
+        "period": "2025 年",
+    },
+    {
+        "key": "weibo_record",
+        "url": "https://3g.sina.com.cn/news/detail/5250192647653992.html",
+        "title": "官方微博@成都地铁（新浪新闻详情页）",
+        "period": "2025-12-31",
+    },
+]
 
 TIMEOUT = (10, 30)
 MAX_RETRIES = 3
@@ -161,8 +200,8 @@ def parse_home_line_meta(html: str, fetched_at: str) -> list[dict]:
     return rows
 
 
-def parse_sina_posts(html: str, fetched_at: str) -> list[dict]:
-    """新浪移动端镜像页里的 @成都地铁 公开微博，只保留「昨日客流」帖。"""
+def parse_sina_posts(html: str, fetched_at: str, source_url: str = WEIBO_MIRROR_URL) -> list[dict]:
+    """新浪移动端镜像页里的官方账号微博，保留「昨日客流」/「早安成都」客流帖。"""
     blocks = re.findall(
         r'<div class="meta">(.*?)</div>\s*</div>\s*<div class="post-text">(.*?)</div>',
         html,
@@ -179,10 +218,10 @@ def parse_sina_posts(html: str, fetched_at: str) -> list[dict]:
         post_time = post_time_match.group(1)
         post_dt = datetime.strptime(post_time, "%Y-%m-%d %H:%M")
         text = strip_tags(body_raw)
-        if "昨日客流" not in text:
+        if "昨日客流" not in text and "早安成都" not in text:
             continue
         content_match = re.search(
-            r"(\d{1,2})月(\d{1,2})日[，,]\s*成都地铁客运量\s*([\d.]+)\s*万人次"
+            r"(\d{1,2})月(\d{1,2})日[，,]?\s*成都地铁客运量\s*([\d.]+)\s*万人次"
             r"(?:[、，,]\s*市域[（(]郊[）)]铁路客运量\s*([\d.]+)\s*万人次)?"
             r"(?:[、，,]\s*有轨电车客运量\s*([\d.]+)\s*万人次)?",
             text,
@@ -190,6 +229,7 @@ def parse_sina_posts(html: str, fetched_at: str) -> list[dict]:
         if not content_match:
             logger.warning("微博帖文格式未匹配，已跳过: %s", text[:80])
             continue
+        account = "成都地铁运营" if "成都地铁运营" in meta else "成都地铁"
         month, day = int(content_match.group(1)), int(content_match.group(2))
         year = post_dt.year - 1 if month > post_dt.month else post_dt.year
         rows.append(
@@ -199,14 +239,98 @@ def parse_sina_posts(html: str, fetched_at: str) -> list[dict]:
                 "suburban_rail_wan": content_match.group(4) or "",
                 "tram_wan": content_match.group(5) or "",
                 "network_total_wan": "",
-                "source": "官方微博@成都地铁（新浪移动端公开镜像页）",
-                "source_url": WEIBO_MIRROR_URL,
+                "source": f"官方微博@{account}（新浪移动端公开镜像页）",
+                "source_url": source_url,
                 "fetched_at": fetched_at,
                 "raw_text": text,
             }
         )
     if not rows:
-        logger.warning("镜像页未解析到「昨日客流」帖文，可能页面结构已变更")
+        logger.warning("镜像页 %s 未解析到客流帖文，可能页面结构已变更", source_url)
+    return rows
+
+
+def page_text(html: str) -> str:
+    """去掉脚本、样式和标签，得到用于正则解析的正文文本。"""
+    body = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", body)
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&#160;", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def ref_row(
+    indicator: str,
+    value_text: str,
+    unit: str,
+    period: str,
+    scope: str,
+    config: dict,
+    fetched_at: str,
+    raw_text: str,
+) -> dict:
+    numeric = re.search(r"[\d.]+", value_text)
+    return {
+        "indicator": indicator,
+        "value_text": value_text,
+        "value_num": numeric.group(0) if numeric else "",
+        "unit": unit,
+        "period": period,
+        "scope": scope,
+        "source_title": config["title"],
+        "source_url": config["url"],
+        "fetched_at": fetched_at,
+        "raw_text": raw_text[:200],
+    }
+
+
+def parse_reference_page(key: str, html: str, fetched_at: str) -> list[dict]:
+    """解析官方文章里的公开平均 / 峰值客流数字；解析不到只告警。"""
+    config = next((item for item in REFERENCE_PAGES if item["key"] == key), None)
+    if config is None or not html:
+        return []
+    text = page_text(html)
+    rows: list[dict] = []
+
+    def add(indicator: str, match: re.Match | None, unit: str, scope: str = "线网", text_value: str = "") -> None:
+        if not match:
+            return
+        value = text_value or match.group(1)
+        rows.append(ref_row(indicator, value, unit, config["period"], scope, config, fetched_at, text))
+
+    if key == "rail_180":
+        add("累计客运量", re.search(r"累计客运量突破\s*(\d+)\s*亿人次", text), "亿人次")
+        add("日均客运量", re.search(r"日均客运量近\s*(\d+)\s*万人次", text), "万人次", text_value="")
+        if rows and rows[-1]["indicator"] == "日均客运量":
+            rows[-1]["value_text"] = "近 " + rows[-1]["value_num"]
+        add("日均客流密度", re.search(r"日均客流密度每公里\s*([\d.]+)\s*万人次", text), "万人次/公里·日")
+        add("运营里程", re.search(r"运营里程已达\s*(\d+)\s*公里", text), "公里")
+        add("800 米覆盖通勤比重", re.search(r"800米覆盖通勤比重达到\s*(\d+)%", text), "%")
+    elif key == "rail_summer":
+        add("暑运总客运量", re.search(r"累计运送乘客数定格在\s*([\d.]+)\s*亿人次", text), "亿人次")
+        add("日均客运量", re.search(r"每天平均\s*([\d.]+)\s*万人次", text), "万人次")
+        add("周末日均客流", re.search(r"周末日均客流达到\s*([\d.]+)\s*万人次", text), "万人次")
+    elif key == "rail_national":
+        add("国庆假期总客运量", re.search(r"共计运送乘客\s*([\d.]+)\s*万人次", text), "万人次")
+        add("日均客运量", re.search(r"日均\s*([\d.]+)\s*万人次", text), "万人次")
+        add("同比增速", re.search(r"日均\s*[\d.]+\s*万人次[，,]\s*较去年同期增长\s*([\d.]+)%", text), "%")
+    elif key == "gzw_2025_avg":
+        add("日均客运量", re.search(r"2025年[，,]?\s*成都地铁日均客运量\s*(\d+)\s*万人次", text), "万人次")
+    elif key == "weibo_record":
+        m = re.search(
+            r"达到\s*([\d.]+)\s*万人次.*?地铁客运量\s*([\d.]+)\s*万人次"
+            r"[、，,]\s*市域[（(]郊[）)]铁路客运量\s*([\d.]+)\s*万人次"
+            r"[、，,]\s*有轨电车客运量\s*([\d.]+)\s*万人次",
+            text,
+        )
+        if m:
+            rows.append(
+                ref_row("单日线网客运量（历史峰值）", m.group(1), "万人次", config["period"], "线网", config, fetched_at, text)
+            )
+            rows.append(ref_row("其中：地铁客运量", m.group(2), "万人次", config["period"], "线网", config, fetched_at, text))
+            rows.append(ref_row("其中：市域铁路客运量", m.group(3), "万人次", config["period"], "线网", config, fetched_at, text))
+            rows.append(ref_row("其中：有轨电车客运量", m.group(4), "万人次", config["period"], "线网", config, fetched_at, text))
+    if not rows:
+        logger.warning("参考页面 %s 未解析到客流数字，已跳过（页面结构可能变化）", config["url"])
     return rows
 
 
@@ -278,15 +402,31 @@ def main() -> int:
     except ConnectionError as exc:
         logger.error("官网首页抓取失败: %s", exc)
 
-    try:
-        sina_html = http_get_text(session, WEIBO_MIRROR_URL)
-        save_raw("sina_chengdu_metro", sina_html)
-        got_any = True
-        weibo_rows = parse_sina_posts(sina_html, fetched_at)
-        daily_rows.extend(weibo_rows)
-        logger.info("镜像页解析「昨日客流」%s 条", len(weibo_rows))
-    except ConnectionError as exc:
-        logger.error("微博镜像页抓取失败: %s", exc)
+    for mirror_url, raw_name, label in [
+        (WEIBO_MIRROR_URL, "sina_chengdu_metro", "@成都地铁"),
+        (WEIBO_MIRROR_OP_URL, "sina_chengdu_metro_operation", "@成都地铁运营"),
+    ]:
+        try:
+            sina_html = http_get_text(session, mirror_url)
+            save_raw(raw_name, sina_html)
+            got_any = True
+            weibo_rows = parse_sina_posts(sina_html, fetched_at, mirror_url)
+            daily_rows.extend(weibo_rows)
+            logger.info("%s 镜像页解析客流帖 %s 条", label, len(weibo_rows))
+        except ConnectionError as exc:
+            logger.error("%s 镜像页抓取失败: %s", label, exc)
+
+    # 官方公开文章里的日均 / 假期 / 峰值客流，作为平均数据参考
+    reference_rows: list[dict] = []
+    for page in REFERENCE_PAGES:
+        try:
+            ref_html = http_get_text(session, page["url"])
+            save_raw("ref_" + page["key"], ref_html)
+            rows = parse_reference_page(page["key"], ref_html, fetched_at)
+            reference_rows.extend(rows)
+            logger.info("参考页 %s 解析 %s 条", page["key"], len(rows))
+        except ConnectionError as exc:
+            logger.warning("参考页抓取失败 %s: %s", page["url"], exc)
 
     if not got_any:
         logger.error("两个来源都失败，未写出任何文件，保留现有 data/ 不变")
@@ -325,6 +465,24 @@ def main() -> int:
         logger.info("写出 line_meta.csv，共 %s 条线路", len(meta_rows))
     else:
         logger.warning("本次未解析到线路概况，未改动 line_meta.csv")
+
+    if reference_rows:
+        ref_fields = [
+            "indicator",
+            "value_text",
+            "value_num",
+            "unit",
+            "period",
+            "scope",
+            "source_title",
+            "source_url",
+            "fetched_at",
+            "raw_text",
+        ]
+        write_csv(DATA_DIR / "official_reference.csv", reference_rows, ref_fields)
+        logger.info("写出 official_reference.csv，共 %s 条参考指标", len(reference_rows))
+    else:
+        logger.warning("本次未解析到官方参考客流，未改动 official_reference.csv")
 
     return 0 if (daily_rows or meta_rows) else 1
 
