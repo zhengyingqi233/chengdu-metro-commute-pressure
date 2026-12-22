@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """成都地铁通勤压力可视化页面。
 
-读取 spider.py 与 demand_spider.py 导出的 CSV，在课堂上演示：
+读取 spider.py、demand_spider.py 与 thirdparty_ridership.py 导出的 CSV，在课堂上演示：
 1. 线网和站点落在地图上，可按线路筛选；
 2. 站点规模、换乘站、平均站间距等基础指标；
 3. 相邻站过远的区段，作为通勤覆盖缺口；
 4. 官方线路里程对照、开通年时间轴、官方每日客流；
-5. 最少换乘次数可达性与近邻异名站对。
+5. 分线客流强度（第三方月报，需求侧补充）；
+6. 最少换乘次数可达性与近邻异名站对。
 
-线网部分描述几何结构；客流部分只使用官方公开页面抓取的每日总量，
-不包含分线客流、限流和列车满载率，页面不把站间距说成拥挤度。
+线网与官方每日客流描述几何结构和总量；分线客流来自第三方公开整理（2024 年 1–4 月），
+不是官方接口；仍不包含分时断面、限流和列车满载率，页面不把站间距说成拥挤度。
 """
 
 from __future__ import annotations
@@ -53,8 +54,8 @@ def load_tables() -> dict[str, pd.DataFrame]:
     tables = {}
     for name in required:
         tables[name.replace(".csv", "")] = pd.read_csv(DATA_DIR / name, encoding="utf-8-sig")
-    # 官方线路元数据与每日客流由 demand_spider.py 生成，缺失时跳过对应模块，不影响线网地图。
-    for name in ["line_meta.csv", "daily_ridership.csv", "official_reference.csv"]:
+    # 线路元数据、每日客流与分线月报分别是官方爬取 / 第三方整理，缺失时跳过对应模块，不影响线网地图。
+    for name in ["line_meta.csv", "daily_ridership.csv", "official_reference.csv", "line_ridership_monthly.csv"]:
         path = DATA_DIR / name
         if path.exists():
             tables[name.replace(".csv", "")] = pd.read_csv(path, encoding="utf-8-sig")
@@ -236,7 +237,10 @@ def main() -> None:
         layout="wide",
     )
     st.title("成都地铁通勤压力可视化分析")
-    st.caption("数据分析可视化课程作业 · 线网覆盖与换乘衔接 + 官方公开每日客流，不含分线客流与满载率")
+    st.caption(
+        "数据分析可视化课程作业 · 线网覆盖、换乘衔接与官方每日客流；"
+        "分线客流为第三方月报整理（2024 年 1–4 月），不含分时断面与满载率"
+    )
 
     try:
         tables = load_tables()
@@ -254,6 +258,7 @@ def main() -> None:
     line_meta = tables.get("line_meta")
     daily = tables.get("daily_ridership")
     reference = tables.get("official_reference")
+    monthly = tables.get("line_ridership_monthly")
 
     with st.sidebar:
         st.header("筛选")
@@ -790,6 +795,227 @@ def main() -> None:
                 "只作量级对照，不与上方样本日均直接合并计算。"
             )
 
+    # ---------- 分线客流与负荷（需求侧，第三方整理） ----------
+    if monthly is not None and not monthly.empty:
+        md = monthly.copy()
+        md["route_short_name"] = md["route_short_name"].astype(str)
+        md["month"] = md["month"].astype(str)
+        md["avg_ridership_wan"] = pd.to_numeric(md["avg_ridership_wan"], errors="coerce")
+        md["network_total_wan"] = pd.to_numeric(md["network_total_wan"], errors="coerce")
+        md = md.dropna(subset=["avg_ridership_wan"])
+        if not md.empty:
+            months = sorted(md["month"].unique())
+            span_text = f"{months[0]} 至 {months[-1]} 共 {len(months)} 个月"
+            st.markdown("### 分线客流与负荷（需求侧补充）")
+            st.caption(
+                "官方只公开线网每日总量、不公开分线客流。这里用第三方整理的《成都轨道交通客流月报》补需求侧："
+                f"{span_text}，每条线的月日均客流。来源是微信公众号「轨行川渝Metro Basin」对官方逐日分线数据的整理，"
+                "**不是官方接口**；2024 年线网只有 13 条线，13、27、30 号线当时尚未开通。"
+            )
+
+            month_check = md.groupby("month").agg(
+                分线合计=("avg_ridership_wan", "sum"), 月报线网日均=("network_total_wan", "first")
+            )
+            valid_check = month_check.dropna()
+            max_dev = (
+                float(((valid_check["分线合计"] - valid_check["月报线网日均"]).abs()
+                       / valid_check["月报线网日均"]).max() * 100)
+                if not valid_check.empty
+                else float("nan")
+            )
+
+            line_stats = (
+                md.groupby("route_short_name")["avg_ridership_wan"]
+                .agg(均值="mean", 最低月="min", 最高月="max")
+                .reset_index()
+                .sort_values("均值", ascending=False)
+                .reset_index(drop=True)
+            )
+            line_stats["分担率（%）"] = line_stats["均值"] / line_stats["均值"].sum() * 100
+
+            # 自身区间平均站间距（与上方「各线路平均站间距」口径一致），用于和客流强度对照。
+            spacing_map = {}
+            for route_name in line_stats["route_short_name"]:
+                own_dist = owners.loc[owners["line_names"].map(lambda names: names == {route_name}), "distance_m"]
+                spacing_map[route_name] = round(float(own_dist.mean()) / 1000, 2) if len(own_dist) else float("nan")
+            line_stats["平均站间距（公里）"] = line_stats["route_short_name"].map(spacing_map)
+
+            length_map = {}
+            if line_meta is not None and not line_meta.empty:
+                length_map = dict(
+                    zip(
+                        line_meta["route_short_name"].astype(str),
+                        pd.to_numeric(line_meta["official_length_km"], errors="coerce"),
+                    )
+                )
+            line_stats["官方里程（公里）"] = line_stats["route_short_name"].map(length_map)
+            line_stats["客流强度（万人次/公里·日）"] = (
+                line_stats["均值"] / line_stats["官方里程（公里）"]
+            )
+
+            top_line = line_stats.iloc[0]
+            long_lines = line_stats[line_stats["平均站间距（公里）"] >= 2.0]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("4 个月分线合计均值", f"{line_stats['均值'].sum():.1f} 万")
+            k2.metric(
+                "客流最高线路",
+                f"{top_line['route_short_name']} {top_line['均值']:.1f} 万",
+                f"分担率 {top_line['分担率（%）']:.1f}%",
+            )
+            if line_stats["客流强度（万人次/公里·日）"].notna().any():
+                top_int = line_stats.loc[line_stats["客流强度（万人次/公里·日）"].idxmax()]
+                k3.metric(
+                    "客流强度最高",
+                    f"{top_int['route_short_name']} {top_int['客流强度（万人次/公里·日）']:.2f}",
+                    "万人次/公里·日",
+                )
+            else:
+                k3.metric("客流强度最高", "—")
+            k4.metric(
+                "站距 ≥2 公里线路分担率",
+                f"{long_lines['分担率（%）'].sum():.1f}%",
+                f"{len(long_lines)} 条线",
+                delta_color="off",
+            )
+
+            bar_df = line_stats.rename(
+                columns={"route_short_name": "线路", "均值": "日均客流（万）"}
+            )
+            order = bar_df["线路"].tolist()
+            bars = (
+                alt.Chart(bar_df)
+                .mark_bar(color="#2b8cbe")
+                .encode(
+                    x=alt.X("线路:N", sort=order, title=None, axis=alt.Axis(labelAngle=-60)),
+                    y=alt.Y("日均客流（万）:Q", title="月日均客流（万人次）"),
+                    tooltip=[
+                        alt.Tooltip("线路:N"),
+                        alt.Tooltip("日均客流（万）:Q", format=".2f"),
+                        alt.Tooltip("最低月:Q", title="最低月（万）", format=".2f"),
+                        alt.Tooltip("最高月:Q", title="最高月（万）", format=".2f"),
+                        alt.Tooltip("分担率（%）:Q", format=".1f"),
+                    ],
+                )
+            )
+            ranges = (
+                alt.Chart(bar_df)
+                .mark_rule(color="#111827", size=1.5)
+                .encode(
+                    x=alt.X("线路:N", sort=order),
+                    y=alt.Y("最低月:Q"),
+                    y2="最高月:Q",
+                )
+            )
+            left_m, right_m = st.columns(2)
+            with left_m:
+                st.markdown("##### 各线路月日均客流（2024 年 1–4 月）")
+                st.altair_chart((bars + ranges).properties(height=320), use_container_width=True)
+                st.caption("柱为 4 个月均值，黑色竖线为月最低–最高区间。")
+
+            scatter_df = line_stats.dropna(
+                subset=["平均站间距（公里）", "客流强度（万人次/公里·日）"]
+            ).copy()
+            rho_text = ""
+            if len(scatter_df) >= 3:
+                ranked = scatter_df[["平均站间距（公里）", "客流强度（万人次/公里·日）"]].rank()
+                rho = ranked.iloc[:, 0].corr(ranked.iloc[:, 1])
+                rho_text = f"两者的秩相关系数 ρ = {rho:.2f}（{len(scatter_df)} 条线）。"
+            if not scatter_df.empty:
+                # 1/2/7 号线三个点挨得很近，手动错开文字标签（数据坐标），避免叠在一起。
+                offsets = {
+                    "1号线": (-0.10, 0.09),
+                    "7号线": (-0.14, -0.08),
+                    "2号线": (0.13, 0.01),
+                    "3号线": (-0.02, 0.08),
+                    "4号线": (0.13, -0.02),
+                    "5号线": (-0.10, 0.02),
+                    "6号线": (0.10, 0.01),
+                    "8号线": (-0.07, 0.07),
+                    "9号线": (0.0, 0.07),
+                    "10号线": (0.12, 0.01),
+                    "17号线": (0.12, 0.0),
+                    "18号线": (0.0, 0.06),
+                    "19号线": (0.0, 0.07),
+                }
+                scatter_df["label_x"] = scatter_df["平均站间距（公里）"] + scatter_df["route_short_name"].map(
+                    lambda name: offsets.get(name, (0, 0))[0]
+                )
+                scatter_df["label_y"] = scatter_df["客流强度（万人次/公里·日）"] + scatter_df["route_short_name"].map(
+                    lambda name: offsets.get(name, (0, 0))[1]
+                )
+                scatter_df["label"] = scatter_df["route_short_name"]
+                scatter_x = alt.X("平均站间距（公里）:Q", title="平均站间距（公里，自身区间）")
+                scatter_y = alt.Y("客流强度（万人次/公里·日）:Q", title="客流强度（万人次/公里·日）")
+                circles = (
+                    alt.Chart(scatter_df)
+                    .mark_circle(size=130, color="#d95f0e", opacity=0.85)
+                    .encode(
+                        x=scatter_x,
+                        y=scatter_y,
+                        tooltip=[
+                            alt.Tooltip("route_short_name:N", title="线路"),
+                            alt.Tooltip("均值:Q", title="日均客流（万）", format=".2f"),
+                            alt.Tooltip("平均站间距（公里）:Q", format=".2f"),
+                            alt.Tooltip("客流强度（万人次/公里·日）:Q", format=".2f"),
+                        ],
+                    )
+                )
+                labels = (
+                    alt.Chart(scatter_df)
+                    .mark_text(fontSize=11)
+                    .encode(
+                        x=alt.X("label_x:Q", title="平均站间距（公里，自身区间）"),
+                        y=alt.Y("label_y:Q", title="客流强度（万人次/公里·日）"),
+                        text="label:N",
+                    )
+                )
+                scatter_chart = (circles + labels).resolve_scale(x="shared", y="shared")
+                with right_m:
+                    st.markdown("##### 站间距越大，单位里程客流越低")
+                    st.altair_chart(scatter_chart.properties(height=320), use_container_width=True)
+                    st.caption(
+                        rho_text
+                        + "客流强度 = 月日均客流 ÷ 官网当前运营里程（2026 年口径）。2025 年起 8、10、17 号线延伸段与 27 号线投运，"
+                        "2024 年的强度会被略微低估；它衡量的是单位里程的客流负荷，不是列车拥挤度。"
+                    )
+
+            top4_share = line_stats.head(4)["分担率（%）"].sum()
+            top4 = line_stats.head(4)
+            top4_names = "、".join(top4["route_short_name"])
+            top4_spacing = top4["平均站间距（公里）"].dropna()
+            top4_spacing_text = (
+                f"{top4_spacing.min():.2f}–{top4_spacing.max():.2f} 公里" if len(top4_spacing) else "较短"
+            )
+            long_text = "、".join(long_lines["route_short_name"]) if not long_lines.empty else "无"
+            st.markdown(
+                f"- **需求高度集中**：{top4_names} 四条线合计承担 {top4_share:.1f}% 的分线客流，"
+                f"它们的平均站间距为 {top4_spacing_text}，客流强度也排在前面。\n"
+                f"- **站距大不等于压力大**：站距 ≥2 公里的 {long_text} 合计只分担 "
+                f"{long_lines['分担率（%）'].sum():.1f}% 的客流，强度倒数。站间距是快线的设计特征，"
+                "把它当作“通勤压力最大”会把方向说反；需求侧看，负荷最重的是站距最短的老城骨干线。\n"
+                "- **仍然缺什么**：月报没有分时断面、进站量和满载率，无法回答“早高峰哪一段最挤”；"
+                "第三方整理也不等于官方发布，只用于线间相对比较。"
+            )
+            if pd.notna(max_dev):
+                st.caption(
+                    f"校验：{len(months)} 个月的分线数值加总与月报给出的线网日均最大偏差 {max_dev:.2f}%，月报内部自洽；"
+                    "该月报“日均客流”不含蓉 2 号线有轨电车。"
+                )
+
+            table = line_stats.rename(
+                columns={
+                    "route_short_name": "线路",
+                    "均值": "2024 年 1–4 月日均客流（万）",
+                    "最低月": "月最低（万）",
+                    "最高月": "月最高（万）",
+                }
+            )
+            for column in table.columns:
+                if table[column].dtype.kind in "fc":
+                    table[column] = table[column].round(2)
+            st.dataframe(table, use_container_width=True, hide_index=True)
+            st.caption("本模块按全量 13 条线计算，不受侧边栏线路筛选影响；分线数据来自 `data/line_ridership_monthly.csv`。")
+
     # ---------- 第三方整理数据：降级、不进入主图 ----------
     for candidate in ["line_ridership_supplement.csv", "ridership.csv"]:
         third_party_path = DATA_DIR / candidate
@@ -893,7 +1119,8 @@ def main() -> None:
 - **平均数据**：样本日均 / 工作日日均 / 周末日均由上方逐日表直接计算；官方公开的全年、暑运、国庆日均与单日峰值来自 `demand_spider.py` 抓取的官网文章和报道（`data/official_reference.csv`），只作量级对照。
 - **换乘次数可达性**：站点—线路二部图上的 0-1 BFS，同线 0 次、换线 1 次，基于全量线网。
 - **近邻异名站对**：站名不同、不共享线路名称、直线距离 <900 米，可能是出闸换乘或步行接驳点，不是官方换乘站。
-- **数据边界**：线网数据来自公开接口或 GTFS，描述车站在哪里、站与站有多远；客流只有官方每日总量，不包含分线客流、限流和列车满载率。
+- **分线客流与负荷**：来自第三方整理的《成都轨道交通客流月报》（微信公众号「轨行川渝Metro Basin」，2024 年 1–4 月），`thirdparty_ridership.py` 抓取解析，非官方接口；只含 13 条已开通线路，13/27/30 号线当时未开通。客流强度 = 月日均客流 ÷ 官网当前运营里程（2026 年口径），不是列车满载率或拥挤度。
+- **数据边界**：线网数据描述车站在哪里、站与站有多远；官方客流只有线网每日总量，分线客流只有 2024 年第三方月报，均不包含分时断面、限流和列车满载率，不能把站间距或客流强度直接读成拥挤程度。
             """
         )
 
