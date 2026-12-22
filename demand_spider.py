@@ -225,6 +225,17 @@ def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
         writer.writerows(rows)
 
 
+def merge_unique_text(existing: str, new: str, separator: str) -> str:
+    """合并来源说明并去重，避免多次运行后出现「官网 + 微博 + 官网 + 微博」。"""
+    parts: list[str] = []
+    for chunk in (existing or "", new or ""):
+        for part in str(chunk).split(separator):
+            part = part.strip()
+            if part and part not in parts:
+                parts.append(part)
+    return separator.join(parts)
+
+
 def merge_daily(existing: list[dict], fresh: list[dict]) -> list[dict]:
     """按日期合并；同一天的新抓取覆盖旧值，历史日期保留，便于每次运行累积序列。"""
     by_date = {row["date"]: row for row in existing if row.get("date")}
@@ -234,10 +245,9 @@ def merge_daily(existing: list[dict], fresh: list[dict]) -> list[dict]:
         # 官网「每日客流」与微博分项口径不同：同一日期两边数值都保留，不为空才覆盖
         for key in ("metro_ridership_wan", "suburban_rail_wan", "tram_wan", "network_total_wan"):
             merged[key] = row.get(key) or old.get(key, "")
-        if old.get("source") and old.get("source") != row.get("source"):
-            merged["source"] = f"{old['source']} + {row['source']}"
-            if old.get("raw_text") and old.get("raw_text") != row.get("raw_text"):
-                merged["raw_text"] = f"{old['raw_text']}；{row['raw_text']}"
+        merged["source"] = merge_unique_text(old.get("source", ""), row.get("source", ""), " + ")
+        merged["source_url"] = merge_unique_text(old.get("source_url", ""), row.get("source_url", ""), "；")
+        merged["raw_text"] = merge_unique_text(old.get("raw_text", ""), row.get("raw_text", ""), "；")
         by_date[row["date"]] = merged
     weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
     rows = []
