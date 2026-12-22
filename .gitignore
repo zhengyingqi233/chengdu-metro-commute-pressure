@@ -16,3 +16,6 @@ data/raw/
 Thumbs.db
 Desktop.ini
 data_backup/
+
+*.miora
+~$*.docx
