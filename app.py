@@ -557,8 +557,11 @@ def main() -> None:
     hub = points[points["is_transfer"] == 1].sort_values(
         ["line_count", "stop_name"], ascending=[False, True]
     )
-    st.markdown("### 换乘衔接压力")
-    st.caption("衔接线路越多，早晚高峰越容易在站厅和换乘通道汇合。这里只统计线网结构，没有进站量。")
+    st.markdown("### 换乘衔接强度（换乘压力的结构代理）")
+    st.caption(
+        "衔接线路越多，高峰时段在站厅与换乘通道汇合的人流越集中。此表只统计线网结构、没有进站量，"
+        "是换乘压力的代理指标，不等于实测拥挤度。"
+    )
     st.dataframe(
         hub[["stop_name", "line_count", "ring", "distance_km"]].rename(
             columns={
