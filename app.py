@@ -89,6 +89,18 @@ def station_points(stops: pd.DataFrame, selected_route_ids: set[str]) -> pd.Data
     return pd.DataFrame(rows)
 
 
+def with_pair_key(frame: pd.DataFrame) -> pd.DataFrame:
+    """物理区间键：两端站名排序后拼接。旧 CSV 没有该列时在页面侧补上。"""
+    if "pair_key" in frame.columns:
+        return frame
+    data = frame.copy()
+    data["pair_key"] = [
+        "|".join(sorted((str(left), str(right))))
+        for left, right in zip(data["from_stop"], data["to_stop"])
+    ]
+    return data
+
+
 def filter_direction(frame: pd.DataFrame, selected_route_ids: set[str]) -> pd.DataFrame:
     """地图和缺口只看每个线路的一个方向，避免上下行把同一段画两次。"""
     data = frame[frame["direction_id"].astype(str) == "0"].copy()
@@ -133,7 +145,7 @@ def main() -> None:
 
     stops = tables["stops"]
     routes = tables["routes"].sort_values("route_sort")
-    segments = tables["segments"]
+    segments = with_pair_key(tables["segments"])
     feed = tables["feed_info"].iloc[0]
 
     with st.sidebar:
@@ -191,6 +203,8 @@ def main() -> None:
     ]
     one_way["is_gap"] = one_way["distance_m"] >= gap_m
     gap_raw = one_way[one_way["is_gap"]].sort_values("distance_m", ascending=False)
+    # 共线区间在多条线路上各有一行。平均站间距和缺口按物理区间只计一次。
+    phys = one_way.drop_duplicates("pair_key")
     gaps = (
         gap_raw.groupby("pair_key", sort=False)
         .agg(
@@ -219,7 +233,7 @@ def main() -> None:
     points["ring"] = points["distance_km"].map(ring_label)
 
     transfer_count = int(points["is_transfer"].sum())
-    mean_gap = float(one_way["distance_m"].mean())
+    mean_gap = float(phys["distance_m"].mean())
     max_gap = float(gap_raw["distance_m"].max()) if not gap_raw.empty else 0.0
 
     c1, c2, c3, c4, c5 = st.columns(5)
@@ -289,13 +303,28 @@ def main() -> None:
     st.pydeck_chart(deck, use_container_width=True)
 
     left, right = st.columns(2)
-    spacing = (
-        one_way.groupby("route_short_name", sort=False)["distance_m"]
-        .mean()
-        .div(1000)
-        .round(2)
-        .rename("平均站间距（公里）")
+    # 归属按全量线网计算。侧边栏只决定图上画出哪些线路名称。
+    network = segments[segments["direction_id"].astype(str) == "0"]
+    owners = (
+        network.groupby("pair_key", sort=False)
+        .agg(
+            distance_m=("distance_m", "first"),
+            line_names=("route_short_name", lambda series: set(map(str, series))),
+        )
     )
+    # 各线路平均站间距：自身区间 / 含共线区间，按物理区间去重后计算。
+    spacing_rows = []
+    for route_name in selected_lines:
+        own = owners.loc[owners["line_names"].map(lambda names: names == {route_name}), "distance_m"]
+        included = owners.loc[owners["line_names"].map(lambda names: route_name in names), "distance_m"]
+        spacing_rows.append(
+            {
+                "线路": route_name,
+                "自身区间（公里）": round(float(own.mean()) / 1000, 2) if len(own) else None,
+                "含共线区间（公里）": round(float(included.mean()) / 1000, 2) if len(included) else None,
+            }
+        )
+    spacing = pd.DataFrame(spacing_rows).set_index("线路")
     # 按线路名称汇总去重站点数，避免 1 号线两个分支各算一次。
     line_names_per_stop = (
         stops["line_names"].fillna("").astype(str).str.split("|").explode().reset_index(drop=True)
@@ -310,7 +339,14 @@ def main() -> None:
     with left:
         st.markdown("### 各线路平均站间距")
         st.bar_chart(spacing)
-        st.caption("平均站间距越大，这条线两端的步行和公交接驳越长。")
+        st.caption(
+            "「自身区间」只统计仅属于该线的物理区间，「含共线区间」把与其他线共用的区间也算进来。"
+            "分类按全量线网计算，侧边栏只决定显示哪些线。"
+            "19 号线含与 18 号线共线 4 段约 35.3 公里。"
+            "站间距是球面弦长，比官方轨道里程平均低约 7%（全网 666.9 公里，官方约 718.95 公里），"
+            "2000 米阈值约相当于 2.1–2.2 公里轨道。"
+            "平均站间距越大，这条线两端的步行和公交接驳越长。"
+        )
     with right:
         st.markdown("### 各线路站点规模")
         st.bar_chart(counts)
@@ -371,11 +407,12 @@ def main() -> None:
     with st.expander("指标说明（演示时可展开）"):
         st.markdown(
             """
-- **站点**：按站名去重。同一站在不同线路上的坐标取平均。
+- **站点**：按站名一行，同名多站坐标取均值。
 - **线路**：按线路名称计数，1 号线的两个分支合并为一条线，共 17 条。
-- **换乘站**：站名出现在两条及以上线路（按线路名称去重，同一线路的支线不算换乘）。
-- **站间距**：相邻站的球面距离，只计算每个线路的一个行车方向；多线共线区段按物理区间去重后统计。
-- **覆盖缺口**：站间距大于侧边栏阈值的区间，共线重复只计一次。阈值可以在课堂上改，方便对比核心区和市域快线。
+- **换乘站**：站名出现在两条及以上线路名称。
+- **站间距**：相邻站的球面距离，只计算每个线路的一个行车方向。头部平均站间距再按物理区间去重，同一对车站只计一次。
+- **各线路平均站间距**：「自身区间」只统计归属线路只有该线的物理区间；「含共线区间」把与其他线共用的区间也算进来。
+- **覆盖缺口**：站间距大于侧边栏阈值的物理区间，共线重复只计一次。阈值可以在课堂上改，方便对比核心区和市域快线。
 - **圈层**：以天府广场为参照，分核心、近郊、远郊。这是空间分组，不是行政区。
 - **数据边界**：来自线网公开接口或 GTFS，描述车站在哪里、站与站有多远，不包含客流、限流和列车满载率。
             """

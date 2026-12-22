@@ -415,17 +415,6 @@ def parse_amap_payload(payload: dict, source_url: str) -> dict[str, pd.DataFrame
         if branch:
             long_name = f"{long_name} {branch}".strip()
         color = str(line.get("cl") or "1F4E79").replace("#", "")
-        route_rows.append(
-            {
-                "route_id": route_id,
-                "route_short_name": short_name,
-                "route_long_name": long_name,
-                "route_color": color,
-                "route_type": "1",  # GTFS：1 表示地铁
-                "route_sort": sort_index,
-                "stop_count": len(stations),
-            }
-        )
 
         parsed_stops = []
         for sequence, station in enumerate(stations, start=1):
@@ -441,16 +430,45 @@ def parse_amap_payload(payload: dict, source_url: str) -> dict[str, pd.DataFrame
                 logger.warning("站点 %s 坐标无法解析: %s", station.get("n"), sl)
                 continue
             lng, lat = gcj02_to_wgs84(lng_gcj, lat_gcj)
-            parsed_stops.append(
-                {
-                    "stop_id": str(station.get("sid") or f"{route_id}-{sequence}"),
-                    "stop_name": str(station.get("n") or "").strip(),
-                    "stop_lat": round(lat, 6),
-                    "stop_lon": round(lng, 6),
-                    "transfer_flag": str(station.get("t") or "0"),
-                    "sequence": sequence,
-                }
-            )
+            candidate = {
+                "stop_id": str(station.get("sid") or f"{route_id}-{sequence}"),
+                "stop_name": str(station.get("n") or "").strip(),
+                "stop_lat": round(lat, 6),
+                "stop_lon": round(lng, 6),
+                # 高德 t=1 只是源数据标志。1 号线主线/支线在四河分岔，不能当成换乘。
+                "amap_transfer_flag": str(station.get("t") or "0"),
+                "sequence": sequence,
+            }
+            # 相邻 sid 或站名相同只留第一座，去掉 4 号线连续两个凤溪河造成的 0 米自环。
+            if parsed_stops and (
+                candidate["stop_id"] == parsed_stops[-1]["stop_id"]
+                or candidate["stop_name"] == parsed_stops[-1]["stop_name"]
+            ):
+                logger.info(
+                    "线路 %s 去掉相邻重复站 %s",
+                    short_name,
+                    candidate["stop_name"],
+                )
+                continue
+            parsed_stops.append(candidate)
+
+        if len(parsed_stops) < 2:
+            logger.warning("线路 %s 有效站点不足，已跳过", short_name)
+            continue
+        for sequence, stop in enumerate(parsed_stops, start=1):
+            stop["sequence"] = sequence
+
+        route_rows.append(
+            {
+                "route_id": route_id,
+                "route_short_name": short_name,
+                "route_long_name": long_name,
+                "route_color": color,
+                "route_type": "1",  # GTFS：1 表示地铁
+                "route_sort": sort_index,
+                "stop_count": len(parsed_stops),
+            }
+        )
 
         # 上行、下行各生成一趟，方便和 GTFS 的 direction_id 对应。下行是站点顺序反过来。
         directions = {0: parsed_stops, 1: list(reversed(parsed_stops))}
@@ -480,7 +498,7 @@ def parse_amap_payload(payload: dict, source_url: str) -> dict[str, pd.DataFrame
                             "stop_lon": stop["stop_lon"],
                             "route_id": route_id,
                             "route_short_name": short_name,
-                            "transfer_flag": stop["transfer_flag"],
+                            "amap_transfer_flag": stop["amap_transfer_flag"],
                         }
                     )
 
@@ -489,17 +507,27 @@ def parse_amap_payload(payload: dict, source_url: str) -> dict[str, pd.DataFrame
 
     stops = pd.DataFrame(stop_rows)
     # lines 保存线路 id，供页面按线路筛选；line_names 保存“1号线”这类名称。
-    # 1 号线有五根松、科学城两个分支，分支 id 不同但名称相同，不能当成换乘。
+    # 换乘只看线路名称：1 号线主线/支线名称相同，高德 t=1 不参与判定。
     id_sets = stops.groupby("stop_name")["route_id"].agg(lambda s: sorted(set(map(str, s))))
     name_sets = stops.groupby("stop_name")["route_short_name"].agg(lambda s: sorted(set(s)))
-    flag_sets = stops.groupby("stop_name")["transfer_flag"].agg(lambda s: "1" in set(map(str, s)))
-    stops["lines"] = stops["stop_name"].map(lambda name: "|".join(id_sets.get(name, [])))
-    stops["line_names"] = stops["stop_name"].map(lambda name: "|".join(name_sets.get(name, [])))
-    stops["is_transfer"] = stops["stop_name"].map(
-        lambda name: int(len(name_sets.get(name, [])) >= 2 or bool(flag_sets.get(name, False)))
-    )
-    stops = stops.drop_duplicates("stop_id")
-    stops = stops[["stop_id", "stop_name", "stop_lat", "stop_lon", "lines", "line_names", "is_transfer"]]
+    flag_sets = stops.groupby("stop_name")["amap_transfer_flag"].agg(lambda s: "1" in set(map(str, s)))
+    # 同名站合成一行。龙港在 8 号线和 19 号线各有一条坐标，取均值。
+    aggregated = []
+    for stop_name, group in stops.groupby("stop_name", sort=False):
+        line_names = name_sets.get(stop_name, [])
+        aggregated.append(
+            {
+                "stop_id": sorted(group["stop_id"].astype(str))[0],
+                "stop_name": stop_name,
+                "stop_lat": round(float(group["stop_lat"].mean()), 6),
+                "stop_lon": round(float(group["stop_lon"].mean()), 6),
+                "lines": "|".join(id_sets.get(stop_name, [])),
+                "line_names": "|".join(line_names),
+                "is_transfer": int(len(line_names) >= 2),
+                "amap_transfer_flag": int(bool(flag_sets.get(stop_name, False))),
+            }
+        )
+    stops = pd.DataFrame(aggregated)
 
     routes = pd.DataFrame(route_rows)
     stop_times = pd.DataFrame(time_rows)
@@ -557,7 +585,17 @@ def build_segments(stop_times: pd.DataFrame) -> pd.DataFrame:
                     "distance_m": round(distance, 1),
                 }
             )
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    # 兜底：站序去重之后仍可能留下同名自环，这种区间不进入表。
+    frame = frame.loc[frame["from_stop"] != frame["to_stop"]].reset_index(drop=True)
+    # 物理区间键追加在末尾。两端站名排序后拼接，共线或方向相反的同一段共用一个键。
+    frame["pair_key"] = [
+        "|".join(sorted((str(left), str(right))))
+        for left, right in zip(frame["from_stop"], frame["to_stop"])
+    ]
+    return frame
 
 
 def save_tables(tables: dict[str, pd.DataFrame]) -> None:
