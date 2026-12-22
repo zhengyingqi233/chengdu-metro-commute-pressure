@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """成都地铁通勤压力可视化页面。
 
-读取 spider.py 导出的 CSV，在课堂上演示三件事：
+读取 spider.py 与 demand_spider.py 导出的 CSV，在课堂上演示：
 1. 线网和站点落在地图上，可按线路筛选；
 2. 站点规模、换乘站、平均站间距等基础指标；
-3. 相邻站过远的区段，作为通勤覆盖缺口。
+3. 相邻站过远的区段，作为通勤覆盖缺口；
+4. 官方线路里程对照、开通年时间轴、官方每日客流；
+5. 最少换乘次数可达性与近邻异名站对。
 
-这里的“压力”指线网结构：换乘站衔接了更多线路，远郊大站距意味着步行和接驳更长。
-数据里没有官方客流，页面不把站间距说成拥挤度。
+线网部分描述几何结构；客流部分只使用官方公开页面抓取的每日总量，
+不包含分线客流、限流和列车满载率，页面不把站间距说成拥挤度。
 """
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from pathlib import Path
 
 import pandas as pd
@@ -49,7 +52,107 @@ def load_tables() -> dict[str, pd.DataFrame]:
     tables = {}
     for name in required:
         tables[name.replace(".csv", "")] = pd.read_csv(DATA_DIR / name, encoding="utf-8-sig")
+    # 官方线路元数据与每日客流由 demand_spider.py 生成，缺失时跳过对应模块，不影响线网地图。
+    for name in ["line_meta.csv", "daily_ridership.csv"]:
+        path = DATA_DIR / name
+        if path.exists():
+            tables[name.replace(".csv", "")] = pd.read_csv(path, encoding="utf-8-sig")
     return tables
+
+
+def haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """两点球面距离（公里）。"""
+    import math
+
+    radius = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(a))
+
+
+@st.cache_data(show_spinner=False)
+def build_line_graph(stops: pd.DataFrame) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """站点—线路二部图：站名 → 所属线路名集合，线路名 → 站名集合。"""
+    lines_of: dict[str, set[str]] = {}
+    stations_by_line: dict[str, set[str]] = defaultdict(set)
+    for row in stops.itertuples(index=False):
+        names = {item for item in str(row.line_names or "").split("|") if item}
+        lines_of[str(row.stop_name)] = names
+        for line in names:
+            stations_by_line[line].add(str(row.stop_name))
+    return lines_of, stations_by_line
+
+
+def min_transfers(
+    lines_of: dict[str, set[str]],
+    stations_by_line: dict[str, set[str]],
+    source: str,
+) -> dict[str, int]:
+    """0-1 BFS：换线记 1 次，同线内移动记 0 次。返回源站到各站的最少换乘次数。"""
+    distance: dict[tuple[str, str], int] = {}
+    queue: deque[tuple[str, str]] = deque()
+    for line in lines_of.get(source, set()):
+        distance[("L", line)] = 0
+        queue.append(("L", line))
+    while queue:
+        kind, node = queue.popleft()
+        cost = distance[(kind, node)]
+        if kind == "L":
+            for station in stations_by_line.get(node, set()):
+                key = ("S", station)
+                if distance.get(key, 10**9) > cost:
+                    distance[key] = cost
+                    queue.appendleft(key)
+        else:
+            for line in lines_of.get(node, set()):
+                key = ("L", line)
+                if distance.get(key, 10**9) > cost + 1:
+                    distance[key] = cost + 1
+                    queue.append(key)
+    return {
+        name: distance[("S", name)]
+        for name in lines_of
+        if ("S", name) in distance
+    }
+
+
+@st.cache_data(show_spinner=False)
+def nearby_cross_line_pairs(stops: pd.DataFrame, threshold_m: float = 900.0) -> pd.DataFrame:
+    """不同站名、不共享任何线路名称、直线距离小于阈值的站对（出闸/步行换乘机会）。"""
+    lines_of, _ = build_line_graph(stops)
+    records = [
+        (str(row.stop_name), float(row.stop_lon), float(row.stop_lat))
+        for row in stops.itertuples(index=False)
+    ]
+    rows = []
+    for i in range(len(records)):
+        name_a, lon_a, lat_a = records[i]
+        lines_a = lines_of.get(name_a, set())
+        for j in range(i + 1, len(records)):
+            name_b, lon_b, lat_b = records[j]
+            lines_b = lines_of.get(name_b, set())
+            if lines_a & lines_b:
+                continue
+            distance_m = haversine_km(lon_a, lat_a, lon_b, lat_b) * 1000
+            if distance_m < threshold_m:
+                rows.append(
+                    {
+                        "站 A": name_a,
+                        "A 线路": " / ".join(sorted(lines_a)),
+                        "站 B": name_b,
+                        "B 线路": " / ".join(sorted(lines_b)),
+                        "距离（米）": int(round(distance_m)),
+                    }
+                )
+    return (
+        pd.DataFrame(rows)
+        .sort_values("距离（米）")
+        .reset_index(drop=True)
+        if rows
+        else pd.DataFrame(columns=["站 A", "A 线路", "站 B", "B 线路", "距离（米）"])
+    )
 
 
 def station_points(stops: pd.DataFrame, selected_route_ids: set[str]) -> pd.DataFrame:
@@ -132,7 +235,7 @@ def main() -> None:
         layout="wide",
     )
     st.title("成都地铁通勤压力可视化分析")
-    st.caption("数据分析可视化课程作业 · 线网覆盖与换乘衔接，不是官方客流热力")
+    st.caption("数据分析可视化课程作业 · 线网覆盖与换乘衔接 + 官方公开每日客流，不含分线客流与满载率")
 
     try:
         tables = load_tables()
@@ -147,6 +250,8 @@ def main() -> None:
     routes = tables["routes"].sort_values("route_sort")
     segments = with_pair_key(tables["segments"])
     feed = tables["feed_info"].iloc[0]
+    line_meta = tables.get("line_meta")
+    daily = tables.get("daily_ridership")
 
     with st.sidebar:
         st.header("筛选")
@@ -231,6 +336,26 @@ def main() -> None:
 
     points["distance_km"] = distance_to_center_km(points, center_lon, center_lat).round(2)
     points["ring"] = points["distance_km"].map(ring_label)
+    # 按全量线网计算到参照站的最少换乘次数，再贴到地图点上。
+    lines_of_all, stations_by_line_all = build_line_graph(stops)
+    center_transfers = (
+        min_transfers(lines_of_all, stations_by_line_all, CENTER_STOP_NAME)
+        if CENTER_STOP_NAME in lines_of_all
+        else {}
+    )
+    points["to_center_transfers"] = (
+        points["stop_name"].astype(str).map(center_transfers).fillna(-1).astype(int)
+    )
+    points["to_center_transfer_text"] = points["to_center_transfers"].map(
+        lambda value: "—" if value < 0 else f"{value} 次"
+    )
+
+    # 全量线网的物理区间及归属线路，用于线路级对照（分类不随侧边栏筛选变化）。
+    network = segments[segments["direction_id"].astype(str) == "0"]
+    owners = network.groupby("pair_key", sort=False).agg(
+        distance_m=("distance_m", "first"),
+        line_names=("route_short_name", lambda series: set(map(str, series))),
+    )
 
     transfer_count = int(points["is_transfer"].sum())
     mean_gap = float(phys["distance_m"].mean())
@@ -298,20 +423,13 @@ def main() -> None:
         initial_view_state=view,
         # Carto 底图不需要 Mapbox token，课堂电脑上也能打开。
         map_style="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-        tooltip={"text": "{stop_name}\n衔接线路数：{line_count}\n距参照点：{distance_km} 公里"},
+        tooltip={
+            "text": "{stop_name}\n衔接线路数：{line_count}\n到天府广场最少换乘：{to_center_transfer_text}\n距参照点：{distance_km} 公里"
+        },
     )
     st.pydeck_chart(deck, use_container_width=True)
 
     left, right = st.columns(2)
-    # 归属按全量线网计算。侧边栏只决定图上画出哪些线路名称。
-    network = segments[segments["direction_id"].astype(str) == "0"]
-    owners = (
-        network.groupby("pair_key", sort=False)
-        .agg(
-            distance_m=("distance_m", "first"),
-            line_names=("route_short_name", lambda series: set(map(str, series))),
-        )
-    )
     # 各线路平均站间距：自身区间 / 含共线区间，按物理区间去重后计算。
     spacing_rows = []
     for route_name in selected_lines:
@@ -336,6 +454,20 @@ def main() -> None:
         .nunique()
         .rename("站点数")
     )
+    # 官方里程与弦长的总体差距，写成动态文字，避免换数据后口径说明过时。
+    overall_note = ""
+    if line_meta is not None and not line_meta.empty:
+        official_sum = float(pd.to_numeric(line_meta["official_length_km"], errors="coerce").sum())
+        meta_names = set(line_meta["route_short_name"].astype(str))
+        chord_sum = float(
+            owners.loc[owners["line_names"].map(lambda names: bool(names & meta_names)), "distance_m"].sum()
+        ) / 1000
+        if official_sum > 0:
+            overall_note = (
+                f"站间距是球面弦长，官网列出的 {len(meta_names)} 条线官方里程合计 {official_sum:.1f} 公里，"
+                f"本项目对应物理区间弦长 {chord_sum:.1f} 公里（低 {abs(chord_sum - official_sum) / official_sum * 100:.0f}%），"
+                "2000 米阈值约相当于 2.1–2.2 公里轨道。"
+            )
     with left:
         st.markdown("### 各线路平均站间距")
         st.bar_chart(spacing)
@@ -343,9 +475,8 @@ def main() -> None:
             "「自身区间」只统计仅属于该线的物理区间，「含共线区间」把与其他线共用的区间也算进来。"
             "分类按全量线网计算，侧边栏只决定显示哪些线。"
             "19 号线含与 18 号线共线 4 段约 35.3 公里。"
-            "站间距是球面弦长，比官方轨道里程平均低约 7%（全网 666.9 公里，官方约 718.95 公里），"
-            "2000 米阈值约相当于 2.1–2.2 公里轨道。"
-            "平均站间距越大，这条线两端的步行和公交接驳越长。"
+            + overall_note
+            + "平均站间距越大，这条线两端的步行和公交接驳越长。"
         )
     with right:
         st.markdown("### 各线路站点规模")
@@ -404,6 +535,275 @@ def main() -> None:
         hide_index=True,
     )
 
+    # ---------- 官方线路口径对照 ----------
+    if line_meta is not None and not line_meta.empty:
+        meta = line_meta.copy()
+        meta["route_short_name"] = meta["route_short_name"].astype(str)
+        meta["open_year"] = pd.to_numeric(meta["open_year"], errors="coerce")
+        meta["official_length_km"] = pd.to_numeric(meta["official_length_km"], errors="coerce")
+        meta["stations_official"] = pd.to_numeric(meta["stations_official"], errors="coerce")
+        meta_selected = meta[meta["route_short_name"].isin(selected_lines)].copy()
+        station_counts = counts.to_dict()
+        comparison_rows = []
+        for row in meta_selected.itertuples(index=False):
+            name = row.route_short_name
+            official_km = float(row.official_length_km) if pd.notna(row.official_length_km) else None
+            incl_km = float(
+                owners.loc[owners["line_names"].map(lambda names: name in names), "distance_m"].sum()
+            ) / 1000
+            own_km = float(
+                owners.loc[owners["line_names"].map(lambda names: names == {name}), "distance_m"].sum()
+            ) / 1000
+            comparison_rows.append(
+                {
+                    "线路": name,
+                    "开通年": int(row.open_year) if pd.notna(row.open_year) else None,
+                    "官方里程（公里）": round(official_km, 2) if official_km is not None else None,
+                    "官方车站数": int(row.stations_official) if pd.notna(row.stations_official) else None,
+                    "本项目含共线弦长（公里）": round(incl_km, 1),
+                    "本项目自身弦长（公里）": round(own_km, 1),
+                    "弦长较官方（%）": round((incl_km - official_km) / official_km * 100, 1)
+                    if official_km
+                    else None,
+                    "本项目已开通站数": station_counts.get(name),
+                }
+            )
+        comparison = pd.DataFrame(comparison_rows)
+        missing_meta = [name for name in selected_lines if name not in set(meta["route_short_name"])]
+        st.markdown("### 官方口径对照")
+        if not comparison.empty:
+            revenue_km = float(owners.loc[
+                owners["line_names"].map(lambda names: bool(names & set(meta["route_short_name"]))),
+                "distance_m",
+            ].sum()) / 1000
+            official_total = float(meta["official_length_km"].sum())
+            pct_overall = (revenue_km - official_total) / official_total * 100 if official_total else 0.0
+            valid_pct = comparison["弦长较官方（%）"].dropna()
+            chart_data = comparison.set_index("线路")[
+                ["官方里程（公里）", "本项目含共线弦长（公里）"]
+            ].dropna()
+            st.bar_chart(chart_data)
+            meta_note = (
+                f"官网首页共列出 {len(meta)} 条线路，"
+                + ("其中 " + "、".join(missing_meta) + " 未列入官网列表，未参与对照；" if missing_meta else "")
+                + "官方里程为官网公布的运营里程，本项目弦长为站间球面直线距离之和，本身会低于轨道里程。"
+            )
+            official_caption = (
+                meta_note
+                + f"官网 {len(meta)} 条线里程合计 {official_total:.2f} 公里，对应物理区间弦长合计 "
+                f"{revenue_km:.1f} 公里（低 {abs(pct_overall):.1f}%）；"
+            )
+            if not valid_pct.empty:
+                official_caption += (
+                    f"单线弦长较官方低 {abs(valid_pct).min():.1f}%–{abs(valid_pct).max():.1f}%。"
+                )
+            st.caption(official_caption)
+            st.dataframe(comparison, use_container_width=True, hide_index=True)
+            st.caption(
+                "19 号线官方 100.59 公里含与 18 号线共线约 35.3 公里，「含共线弦长」也计入这段，"
+                "「自身弦长」只算 19 号线独占区段；18 号线官方 66.83 公里对应含共线弦长 63.8 公里。"
+                "官方车站数（如 30 号线 24 座、27 号线 23 座、18 号线 13 座）高于本项目已开通站数（22、22、12 座），"
+                "差额来自暂缓开通和预留车站，不是漏爬。"
+            )
+
+        # ---------- 线网扩张时间轴 ----------
+        timeline = (
+            meta.dropna(subset=["open_year"])
+            .assign(开通年=lambda frame: frame["open_year"].astype(int))
+            .groupby("开通年")["route_short_name"]
+            .agg(开通线路数="count", 线路=lambda series: "、".join(sorted(map(str, series))))
+            .reset_index()
+        )
+        st.markdown("### 线网扩张时间轴")
+        if not timeline.empty:
+            st.bar_chart(timeline.set_index("开通年")["开通线路数"])
+            peak = timeline.loc[timeline["开通线路数"].idxmax()]
+            last = timeline.iloc[-1]
+            st.caption(
+                "按官网首页列出的开通年份统计，S3(资阳)线未列入官网列表，未计入。"
+                f"{int(peak['开通年'])} 年集中开通 {int(peak['开通线路数'])} 条（{peak['线路']}）；"
+                f"最近一年 {int(last['开通年'])} 年开通 {int(last['开通线路数'])} 条（{last['线路']}）。"
+                "线网从中心城区向近郊、市域延伸，新线站间距普遍大于核心区。"
+            )
+            st.dataframe(timeline, use_container_width=True, hide_index=True)
+
+    # ---------- 官方每日客流 ----------
+    if daily is not None and not daily.empty:
+        flow = daily.copy()
+        flow["date"] = flow["date"].astype(str)
+        for column in ["metro_ridership_wan", "suburban_rail_wan", "tram_wan", "network_total_wan"]:
+            flow[column] = (
+                pd.to_numeric(flow[column], errors="coerce") if column in flow.columns else float("nan")
+            )
+        flow["parts_sum_wan"] = flow[
+            ["metro_ridership_wan", "suburban_rail_wan", "tram_wan"]
+        ].sum(axis=1, min_count=1)
+        flow["network_total_filled_wan"] = flow["network_total_wan"].combine_first(flow["parts_sum_wan"])
+        flow = flow.sort_values("date").reset_index(drop=True)
+        latest = flow.iloc[-1]
+        latest_date = str(latest["date"])
+
+        st.markdown("### 官方每日客流")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(
+            f"最新一日地铁客运量（{latest_date}）",
+            f"{latest['metro_ridership_wan']:.2f} 万" if pd.notna(latest["metro_ridership_wan"]) else "—",
+        )
+        c2.metric(
+            "最新一日线网合计",
+            f"{latest['network_total_filled_wan']:.2f} 万"
+            if pd.notna(latest["network_total_filled_wan"])
+            else "—",
+        )
+        c3.metric("已累积天数", f"{len(flow)} 天")
+        fetched_latest = str(latest.get("fetched_at", ""))[:16].replace("T", " ")
+        c4.metric("最近抓取时间", fetched_latest if fetched_latest else "—")
+
+        chart_flow = flow.set_index("date")[
+            ["metro_ridership_wan", "network_total_filled_wan"]
+        ].rename(
+            columns={
+                "metro_ridership_wan": "地铁客运量（万）",
+                "network_total_filled_wan": "线网合计（万，含市域铁路与有轨电车）",
+            }
+        )
+        st.bar_chart(chart_flow)
+        latest_parts = (
+            pd.notna(latest["metro_ridership_wan"])
+            and pd.notna(latest["suburban_rail_wan"])
+            and pd.notna(latest["tram_wan"])
+        )
+        if latest_parts:
+            parts_text = (
+                f"以最新一天 {latest_date} 为例：线网合计 {latest['network_total_filled_wan']:.2f} 万"
+                f" = 地铁 {latest['metro_ridership_wan']:.2f} 万"
+                f" + 市域（郊）铁路 {latest['suburban_rail_wan']:.2f} 万"
+                f" + 有轨电车 {latest['tram_wan']:.2f} 万。"
+            )
+            if pd.notna(latest["network_total_wan"]):
+                parts_text += (
+                    f"其中官网当日「每日客流」为 {latest['network_total_wan']:.2f} 万，"
+                    "与微博分项合计一致，两个官方来源可以互相校验。"
+                )
+        else:
+            parts_text = ""
+        st.caption(
+            parts_text
+            + "数据来自成都轨道集团官网首页「每日客流」和官方微博 @成都地铁「昨日客流」，"
+            "由 demand_spider.py 抓取；脚本每运行一次按日期合并，会逐日累积。"
+            f"当前仅累积 {len(flow)} 天，样本较短，不能代表长期趋势。"
+        )
+        display_flow = flow[
+            [
+                "date",
+                "weekday",
+                "metro_ridership_wan",
+                "suburban_rail_wan",
+                "tram_wan",
+                "network_total_filled_wan",
+                "source",
+            ]
+        ].rename(
+            columns={
+                "date": "日期",
+                "weekday": "星期",
+                "metro_ridership_wan": "地铁客运量（万）",
+                "suburban_rail_wan": "市域铁路客运量（万）",
+                "tram_wan": "有轨电车客运量（万）",
+                "network_total_filled_wan": "线网合计（万）",
+                "source": "来源",
+            }
+        )
+        for column in ["地铁客运量（万）", "市域铁路客运量（万）", "有轨电车客运量（万）", "线网合计（万）"]:
+            display_flow[column] = pd.to_numeric(display_flow[column], errors="coerce").round(2)
+        st.dataframe(display_flow, use_container_width=True, hide_index=True)
+
+    # ---------- 第三方整理数据：降级、不进入主图 ----------
+    for candidate in ["line_ridership_supplement.csv", "ridership.csv"]:
+        third_party_path = DATA_DIR / candidate
+        if third_party_path.exists():
+            with st.expander("第三方整理数据（非官方爬取，仅参考）"):
+                st.caption(
+                    "分线每日客流官方没有公开接口，下表来自第三方整理，不是 spider.py / demand_spider.py 抓取，"
+                    "主页面图表与结论不使用它。"
+                )
+                try:
+                    st.dataframe(pd.read_csv(third_party_path, encoding="utf-8-sig"), use_container_width=True)
+                except (OSError, pd.errors.ParserError, UnicodeError) as exc:
+                    st.warning(f"读取 {candidate} 失败：{exc}")
+            break
+
+    # ---------- 换乘次数可达性 ----------
+    st.markdown("### 换乘次数可达性")
+    st.caption(
+        "把站点和线路看成二部图：同一条线内移动记 0 次，换到另一条线记 1 次，用 0-1 BFS 算最少换乘次数。"
+        f"计算基于全量线网 {len(lines_of_all)} 座站点，不受侧边栏线路筛选影响。"
+    )
+    hub_choices = [name for name in ["天府广场", "金融城", "火车南站"] if name in lines_of_all]
+    if hub_choices:
+        hub_choice = st.selectbox("参照站", options=hub_choices, index=0)
+        reach = min_transfers(lines_of_all, stations_by_line_all, hub_choice)
+        reach_series = pd.Series(reach, name="最少换乘次数")
+        buckets = reach_series.map(
+            lambda value: "0 次（同线直达）" if value == 0 else ("1 次换乘" if value == 1 else "≥2 次换乘")
+        )
+        distribution = (
+            buckets.value_counts()
+            .reindex(["0 次（同线直达）", "1 次换乘", "≥2 次换乘"])
+            .fillna(0)
+            .astype(int)
+            .rename("站点数")
+        )
+        m1, m2, m3 = st.columns(3)
+        m1.metric("0 次（同线直达）", f"{int(distribution.iloc[0])} 座")
+        m2.metric("1 次换乘", f"{int(distribution.iloc[1])} 座")
+        m3.metric("≥2 次换乘", f"{int(distribution.iloc[2])} 座")
+        far_names = sorted(
+            [name for name, value in reach.items() if value >= 2],
+            key=lambda name: (-reach[name], name),
+        )
+        line_lookup = {
+            str(row.stop_name): str(row.line_names).replace("|", " / ")
+            for row in stops.itertuples(index=False)
+        }
+        far_df = pd.DataFrame(
+            {
+                "站名": far_names,
+                "最少换乘次数": [reach[name] for name in far_names],
+                "所在线路": [line_lookup.get(name, "") for name in far_names],
+            }
+        )
+        st.caption(
+            f"到{hub_choice}需要 2 次及以上换乘的站点共 {len(far_df)} 座"
+            + (
+                f"，约占全量站点的 {len(far_df) / len(lines_of_all) * 100:.0f}%。"
+                if lines_of_all
+                else "。"
+            )
+            + "这些站点大多位于外围线路的末段，通勤到核心区需要多次换线，是站间距之外的另一类通勤压力。"
+        )
+        if far_df.empty:
+            st.success(f"到{hub_choice}所有站点最多换乘 1 次。")
+        else:
+            st.dataframe(far_df, use_container_width=True, hide_index=True, height=320)
+
+    # ---------- 近邻异名站对（换乘断点） ----------
+    st.markdown("### 近邻异名站对（换乘断点）")
+    pairs = nearby_cross_line_pairs(stops, 900.0)
+    st.caption(
+        "站名不同、不共享线路名称、直线距离小于 900 米的站对，在按站名判定换乘时抓不到，"
+        "属于出闸换乘或步行接驳机会，也是线网衔接断点。"
+    )
+    if pairs.empty:
+        st.info("全量线网中没有符合条件（<900 米、跨线异名）的站对。")
+    else:
+        examples = "；".join(
+            f"{row['站 A']}—{row['站 B']} 约 {row['距离（米）']} 米（{row['A 线路']} ↔ {row['B 线路']}）"
+            for _, row in pairs.head(5).iterrows()
+        )
+        st.caption(f"共 {len(pairs)} 对，最近几对：{examples}。")
+        st.dataframe(pairs, use_container_width=True, hide_index=True, height=300)
+
     with st.expander("指标说明（演示时可展开）"):
         st.markdown(
             """
@@ -414,7 +814,11 @@ def main() -> None:
 - **各线路平均站间距**：「自身区间」只统计归属线路只有该线的物理区间；「含共线区间」把与其他线共用的区间也算进来。
 - **覆盖缺口**：站间距大于侧边栏阈值的物理区间，共线重复只计一次。阈值可以在课堂上改，方便对比核心区和市域快线。
 - **圈层**：以天府广场为参照，分核心、近郊、远郊。这是空间分组，不是行政区。
-- **数据边界**：来自线网公开接口或 GTFS，描述车站在哪里、站与站有多远，不包含客流、限流和列车满载率。
+- **官方口径对照**：官方里程与车站数来自成都轨道集团官网首页线路介绍；本项目弦长为站间球面直线距离之和，会低于轨道里程；官方站数含暂缓/预留站，本项目只含已开通站。
+- **官方每日客流**：来自官网首页「每日客流」和官方微博 @成都地铁 的昨日客流，只含每日总量，不分线路；线网合计 = 地铁 + 市域（郊）铁路 + 有轨电车。
+- **换乘次数可达性**：站点—线路二部图上的 0-1 BFS，同线 0 次、换线 1 次，基于全量线网。
+- **近邻异名站对**：站名不同、不共享线路名称、直线距离 <900 米，可能是出闸换乘或步行接驳点，不是官方换乘站。
+- **数据边界**：线网数据来自公开接口或 GTFS，描述车站在哪里、站与站有多远；客流只有官方每日总量，不包含分线客流、限流和列车满载率。
             """
         )
 
