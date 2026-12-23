@@ -125,6 +125,112 @@ TRANSFER_PENALTY_MIN = 6.0
 RIDE_SPEED_KMH = 35.0
 PRESSURE_WEIGHTS = {"load": 0.60, "transfer": 0.25, "detour": 0.15}
 TRANSFER_SCORE = {0: 0.0, 1: 40.0, 2: 70.0}
+# 分级不拍固定分数：用全网站对得分分布的第 40 / 70 / 90 百分位做切点。
+PRESSURE_LEVEL_QUANTILES = (0.40, 0.70, 0.90)
+
+
+@st.cache_data(show_spinner=False)
+def pressure_score_thresholds(
+    stops: pd.DataFrame,
+    segments: pd.DataFrame,
+    intensity_map: dict[str, float],
+    fallback_intensity: float,
+    max_intensity: float,
+) -> dict:
+    """跑全量站对（有向），取压力指数分布的 P40 / P70 / P90 作为分级阈值。
+
+    同一套 Dijkstra：状态为 (站点, 线路)，乘车 35 km/h、换乘 6 分钟；
+    在松弛时累计乘距、按乘距加权的强度与换乘次数，不必回溯路径。
+    返回 {"p40", "p70", "p90", "n_pairs"}；站点间不可达的对不参与统计。
+    """
+    import heapq
+
+    coords = {
+        str(row.stop_name): (float(row.stop_lon), float(row.stop_lat))
+        for row in stops.itertuples(index=False)
+    }
+    lines_of, _ = build_line_graph(stops)
+    adj: dict[tuple[str, str], list[tuple[tuple[str, str], float, float, str]]] = defaultdict(list)
+    seen = set()
+    one_way = segments[segments["direction_id"].astype(str) == "0"]
+    for row in one_way.itertuples(index=False):
+        start, end = str(row.from_stop), str(row.to_stop)
+        line, dist_m = str(row.route_short_name), float(row.distance_m)
+        if (line, start, end) in seen:
+            continue
+        seen.add((line, start, end))
+        minutes = dist_m / 1000.0 / RIDE_SPEED_KMH * 60.0
+        adj[(start, line)].append(((end, line), minutes, dist_m, "ride"))
+        adj[(end, line)].append(((start, line), minutes, dist_m, "ride"))
+    for station, names in lines_of.items():
+        for l1 in names:
+            for l2 in names:
+                if l1 != l2:
+                    adj[(station, l1)].append(((station, l2), TRANSFER_PENALTY_MIN, 0.0, "transfer"))
+
+    scores: list[float] = []
+    for origin in lines_of:
+        dist: dict[tuple[str, str], float] = {}
+        acc_d: dict[tuple[str, str], float] = {}
+        acc_i: dict[tuple[str, str], float] = {}
+        acc_t: dict[tuple[str, str], int] = {}
+        queue: list[tuple[float, tuple[str, str]]] = []
+        for line in lines_of[origin]:
+            state = (origin, line)
+            dist[state] = 0.0
+            acc_d[state] = 0.0
+            acc_i[state] = 0.0
+            acc_t[state] = 0
+            heapq.heappush(queue, (0.0, state))
+        while queue:
+            cost, state = heapq.heappop(queue)
+            if cost > dist.get(state, float("inf")) + 1e-9:
+                continue
+            station, line = state
+            d0, i0, t0 = acc_d[state], acc_i[state], acc_t[state]
+            for nxt, minutes, dist_m, kind in adj.get(state, []):
+                next_cost = cost + minutes
+                if next_cost < dist.get(nxt, float("inf")) - 1e-12:
+                    dist[nxt] = next_cost
+                    if kind == "ride":
+                        acc_d[nxt] = d0 + dist_m
+                        acc_i[nxt] = i0 + dist_m * intensity_map.get(line, fallback_intensity)
+                        acc_t[nxt] = t0
+                    else:
+                        acc_d[nxt] = d0
+                        acc_i[nxt] = i0
+                        acc_t[nxt] = t0 + 1
+                    heapq.heappush(queue, (next_cost, nxt))
+        lon0, lat0 = coords[origin]
+        for dest, names in lines_of.items():
+            if dest == origin:
+                continue
+            best_state, best_t = None, float("inf")
+            for line in names:
+                state = (dest, line)
+                if dist.get(state, float("inf")) < best_t:
+                    best_t, best_state = dist[state], state
+            if best_state is None or acc_d[best_state] <= 0:
+                continue
+            total_km = acc_d[best_state] / 1000.0
+            lon1, lat1 = coords[dest]
+            straight_km = max(haversine_km(lon0, lat0, lon1, lat1), 0.05)
+            load_score = min(100.0, acc_i[best_state] / acc_d[best_state] / max_intensity * 100.0)
+            transfer_score = TRANSFER_SCORE.get(acc_t[best_state], 100.0)
+            detour_score = max(0.0, min(1.0, (total_km / straight_km - 1.1) / 0.9)) * 100.0
+            scores.append(
+                PRESSURE_WEIGHTS["load"] * load_score
+                + PRESSURE_WEIGHTS["transfer"] * transfer_score
+                + PRESSURE_WEIGHTS["detour"] * detour_score
+            )
+    series = pd.Series(scores)
+    q40, q70, q90 = PRESSURE_LEVEL_QUANTILES
+    return {
+        "p40": float(series.quantile(q40)),
+        "p70": float(series.quantile(q70)),
+        "p90": float(series.quantile(q90)),
+        "n_pairs": int(series.size),
+    }
 
 
 def line_load_intensities(
@@ -267,8 +373,13 @@ def commute_pressure_index(
     intensity_map: dict[str, float],
     fallback_intensity: float,
     max_intensity: float,
+    level_thresholds: dict | None = None,
 ) -> dict:
-    """A→B 通勤压力指数：车上负荷 60% + 换乘负担 25% + 绕行 15%，输出 0–100。"""
+    """A→B 通勤压力指数：车上负荷 60% + 换乘负担 25% + 绕行 15%，输出 0–100。
+
+    level_thresholds 传入全量站对的分位阈值（P40/P70/P90）时按分位定级；
+    不传则退回旧的固定切点（35/55/70），仅用于离线对照。
+    """
     total_m = sum(row["distance_m"] for row in route["segments"]) or 1.0
     path_intensity = (
         sum(
@@ -287,7 +398,16 @@ def commute_pressure_index(
         + PRESSURE_WEIGHTS["transfer"] * transfer_score
         + PRESSURE_WEIGHTS["detour"] * detour_score
     )
-    if score < 35:
+    if level_thresholds:
+        if score < level_thresholds["p40"]:
+            level = "低"
+        elif score < level_thresholds["p70"]:
+            level = "中等"
+        elif score < level_thresholds["p90"]:
+            level = "较高"
+        else:
+            level = "高"
+    elif score < 35:
         level = "低"
     elif score < 55:
         level = "中等"
@@ -1274,8 +1394,11 @@ def main() -> None:
             if route is None:
                 st.warning("这两个站之间没有找到连通的线路。")
             else:
+                thresholds = pressure_score_thresholds(
+                    stops, segments, intensity_map, fallback_intensity, max_intensity
+                )
                 pressure = commute_pressure_index(
-                    route, intensity_map, fallback_intensity, max_intensity
+                    route, intensity_map, fallback_intensity, max_intensity, thresholds
                 )
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric(
@@ -1377,10 +1500,15 @@ def main() -> None:
                         "- **换乘负担分（0–100）**：0 次 0 分、1 次 40 分、2 次 70 分、3 次及以上 100 分。\n"
                         "- **绕行分（0–100）**：实乘距离 ÷ 起终点直线距离；1.1 倍以内 0 分，2.0 倍及以上 100 分。\n"
                         f"- **合成**：{PRESSURE_WEIGHTS['load']:.0%} 车上负荷 + {PRESSURE_WEIGHTS['transfer']:.0%} 换乘负担 "
-                        f"+ {PRESSURE_WEIGHTS['detour']:.0%} 绕行；<35 低、35–55 中等、55–70 较高、≥70 高。\n"
+                        f"+ {PRESSURE_WEIGHTS['detour']:.0%} 绕行。\n"
+                        f"- **分级**：不用固定分数。把全量 {thresholds['n_pairs']:,} 个有向站对的指数排一遍，"
+                        f"低于第 40 百分位（{thresholds['p40']:.1f}）为低、40–70 百分位（{thresholds['p70']:.1f}）为中等、"
+                        f"70–90 百分位（{thresholds['p90']:.1f}）为较高、前 10% 为高；阈值由数据算出、可复算。\n"
+                        "- **依据**：三个维度对应 GB/T 38374—2019 的客运强度、换乘系数与平均运距；"
+                        "权重合成参照 JT/T 1469—2023 由评估目的确定权重的做法，并做过权重扰动与单指标基线对照。\n"
                         "- **边界**：分线客流是第三方月报的 2024 年线级月均、不是分时断面，所以这个指数能比较"
                         "“哪条路径相对更挤、更折腾”，不能回答“今天早高峰 8 点这一班挤不挤”；"
-                        "权重和分级是课程作业自定义的透明规则，不是官方标准。"
+                        "权重与换乘、绕行的分段是自定义规则，不是官方标准。"
                     )
 
     # ---------- 第三方整理数据：降级、不进入主图 ----------
