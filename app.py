@@ -7,7 +7,8 @@
 3. 相邻站过远的区段，作为通勤覆盖缺口；
 4. 官方线路里程对照、开通年时间轴、官方每日客流；
 5. 分线客流强度（第三方月报，需求侧补充）；
-6. 最少换乘次数可达性与近邻异名站对。
+6. 最少换乘次数可达性与近邻异名站对；
+7. A→B 通勤压力指数（衡量指标：车上负荷 60% + 换乘负担 25% + 绕行 15%）。
 
 线网与官方每日客流描述几何结构和总量；分线客流来自第三方公开整理（2024 年 1–4 月），
 不是官方接口；仍不包含分时断面、限流和列车满载率，页面不把站间距说成拥挤度。
@@ -117,6 +118,195 @@ def min_transfers(
         name: distance[("S", name)]
         for name in lines_of
         if ("S", name) in distance
+    }
+
+
+TRANSFER_PENALTY_MIN = 6.0
+RIDE_SPEED_KMH = 35.0
+PRESSURE_WEIGHTS = {"load": 0.60, "transfer": 0.25, "detour": 0.15}
+TRANSFER_SCORE = {0: 0.0, 1: 40.0, 2: 70.0}
+
+
+def line_load_intensities(
+    monthly: pd.DataFrame, line_meta: pd.DataFrame
+) -> tuple[dict[str, float], float, float]:
+    """各线路客流强度（万人次/公里·日）= 2024 月报月日均客流 ÷ 官方里程。
+
+    返回 (线路→强度, 中位数, 最大值)。13、27、30 号线 2024 年 1–4 月尚未开通，
+    分线月报没有它们，调用方用中位数暂代并显式标注。
+    """
+    data = monthly.copy()
+    data["route_short_name"] = data["route_short_name"].astype(str)
+    data["avg_ridership_wan"] = pd.to_numeric(data["avg_ridership_wan"], errors="coerce")
+    mean_wan = data.groupby("route_short_name")["avg_ridership_wan"].mean()
+    meta = line_meta.copy()
+    meta["route_short_name"] = meta["route_short_name"].astype(str)
+    lengths = pd.to_numeric(
+        meta.set_index("route_short_name")["official_length_km"], errors="coerce"
+    )
+    intensity = (mean_wan / lengths).dropna()
+    intensity_map = {str(key): float(value) for key, value in intensity.items()}
+    return intensity_map, float(intensity.median()), float(intensity.max())
+
+
+def shortest_transit_route(
+    stops: pd.DataFrame,
+    segments: pd.DataFrame,
+    origin: str,
+    destination: str,
+) -> dict | None:
+    """按总时间最短找 A→B 路径：乘车按 35 km/h，换一次线加 6 分钟。
+
+    状态是 (站点, 线路)：同一状态内沿相邻站移动，同站换到另一条线付换乘时间。
+    返回分段线路、换乘站、乘距、直线距离与预计时间；不可达返回 None。
+    """
+    import heapq
+
+    coords = {
+        str(row.stop_name): (float(row.stop_lon), float(row.stop_lat))
+        for row in stops.itertuples(index=False)
+    }
+    lines_of, _ = build_line_graph(stops)
+    if origin not in lines_of or destination not in lines_of:
+        return None
+
+    ride: dict[tuple[str, str], list[tuple[str, float]]] = defaultdict(list)
+    one_way = segments[segments["direction_id"].astype(str) == "0"]
+    for row in one_way.itertuples(index=False):
+        start, end = str(row.from_stop), str(row.to_stop)
+        line, dist_m = str(row.route_short_name), float(row.distance_m)
+        ride[(start, line)].append((end, dist_m))
+        ride[(end, line)].append((start, dist_m))
+
+    best: dict[tuple[str, str], float] = {}
+    prev: dict[tuple[str, str], tuple[tuple[str, str], str, float]] = {}
+    queue: list[tuple[float, tuple[str, str]]] = []
+    for line in lines_of[origin]:
+        state = (origin, line)
+        best[state] = 0.0
+        heapq.heappush(queue, (0.0, state))
+
+    end_state = None
+    while queue:
+        cost, state = heapq.heappop(queue)
+        if cost > best.get(state, float("inf")) + 1e-9:
+            continue
+        station, line = state
+        if station == destination:
+            end_state = state
+            break
+        for nxt, dist_m in ride.get(state, []):
+            next_cost = cost + dist_m / 1000.0 / RIDE_SPEED_KMH * 60.0
+            next_state = (nxt, line)
+            if next_cost < best.get(next_state, float("inf")):
+                best[next_state] = next_cost
+                prev[next_state] = (state, "ride", dist_m)
+                heapq.heappush(queue, (next_cost, next_state))
+        for other_line in lines_of.get(station, set()):
+            if other_line == line:
+                continue
+            next_state = (station, other_line)
+            next_cost = cost + TRANSFER_PENALTY_MIN
+            if next_cost < best.get(next_state, float("inf")):
+                best[next_state] = next_cost
+                prev[next_state] = (state, "transfer", 0.0)
+                heapq.heappush(queue, (next_cost, next_state))
+    if end_state is None:
+        return None
+
+    states = [end_state]
+    while states[-1] in prev:
+        states.append(prev[states[-1]][0])
+    states.reverse()
+
+    legs: list[dict] = []
+    transfer_events: list[dict] = []
+    segment_rows: list[dict] = []
+    for left, right in zip(states[:-1], states[1:]):
+        _, kind, dist_m = prev[right]
+        if kind == "transfer":
+            transfer_events.append(
+                {"station": left[0], "from": left[1], "to": right[1]}
+            )
+            continue
+        segment_rows.append(
+            {"line": right[1], "from": left[0], "to": right[0], "distance_m": dist_m}
+        )
+        if legs and legs[-1]["line"] == right[1] and legs[-1]["to"] == left[0]:
+            legs[-1]["to"] = right[0]
+            legs[-1]["km"] += dist_m / 1000.0
+        else:
+            legs.append(
+                {"line": right[1], "from": left[0], "to": right[0], "km": dist_m / 1000.0}
+            )
+    for leg in legs:
+        leg["km"] = round(leg["km"], 2)
+
+    total_km = sum(row["distance_m"] for row in segment_rows) / 1000.0
+    lon_a, lat_a = coords[origin]
+    lon_b, lat_b = coords[destination]
+    straight_km = max(haversine_km(lon_a, lat_a, lon_b, lat_b), 0.05)
+    transfer_count = len(transfer_events)
+    return {
+        "origin": origin,
+        "destination": destination,
+        "legs": legs,
+        "segments": segment_rows,
+        "transfers": transfer_events,
+        "transfer_count": transfer_count,
+        "total_km": total_km,
+        "straight_km": straight_km,
+        "ride_min": total_km / RIDE_SPEED_KMH * 60.0,
+        "total_min": total_km / RIDE_SPEED_KMH * 60.0
+        + transfer_count * TRANSFER_PENALTY_MIN,
+    }
+
+
+def commute_pressure_index(
+    route: dict,
+    intensity_map: dict[str, float],
+    fallback_intensity: float,
+    max_intensity: float,
+) -> dict:
+    """A→B 通勤压力指数：车上负荷 60% + 换乘负担 25% + 绕行 15%，输出 0–100。"""
+    total_m = sum(row["distance_m"] for row in route["segments"]) or 1.0
+    path_intensity = (
+        sum(
+            row["distance_m"] * intensity_map.get(row["line"], fallback_intensity)
+            for row in route["segments"]
+        )
+        / total_m
+    )
+    load_score = min(100.0, path_intensity / max_intensity * 100.0)
+    transfer_count = route["transfer_count"]
+    transfer_score = TRANSFER_SCORE.get(transfer_count, 100.0)
+    detour_ratio = route["total_km"] / route["straight_km"]
+    detour_score = max(0.0, min(1.0, (detour_ratio - 1.1) / 0.9)) * 100.0
+    score = (
+        PRESSURE_WEIGHTS["load"] * load_score
+        + PRESSURE_WEIGHTS["transfer"] * transfer_score
+        + PRESSURE_WEIGHTS["detour"] * detour_score
+    )
+    if score < 35:
+        level = "低"
+    elif score < 55:
+        level = "中等"
+    elif score < 70:
+        level = "较高"
+    else:
+        level = "高"
+    missing = sorted(
+        {row["line"] for row in route["segments"] if row["line"] not in intensity_map}
+    )
+    return {
+        "score": score,
+        "level": level,
+        "load_score": load_score,
+        "transfer_score": transfer_score,
+        "detour_score": detour_score,
+        "path_intensity": path_intensity,
+        "detour_ratio": detour_ratio,
+        "missing_lines": missing,
     }
 
 
@@ -238,7 +428,7 @@ def main() -> None:
     )
     st.title("成都地铁通勤压力可视化分析")
     st.caption(
-        "数据分析可视化课程作业 · 线网覆盖、换乘衔接与官方每日客流；"
+        "数据分析可视化课程作业 · 线网覆盖、换乘衔接、官方每日客流与 A→B 通勤压力指数；"
         "分线客流为第三方月报整理（2024 年 1–4 月），不含分时断面与满载率"
     )
 
@@ -1041,6 +1231,157 @@ def main() -> None:
                     table[column] = table[column].round(2)
             st.dataframe(table, use_container_width=True, hide_index=True)
             st.caption("本模块按全量 13 条线计算，不受侧边栏线路筛选影响；分线数据来自 `data/line_ridership_monthly.csv`。")
+
+    # ---------- A→B 通勤压力指数（衡量指标） ----------
+    if (
+        monthly is not None
+        and not monthly.empty
+        and line_meta is not None
+        and not line_meta.empty
+    ):
+        st.markdown("### A→B 通勤压力指数（怎么判断这一趟挤不挤）")
+        st.caption(
+            "回答“从 A 到 B 这一趟挤不挤、折腾不折腾”。先按总时间最短（乘车 35 公里/小时、每次换乘 6 分钟）"
+            "确定路径，再给三项打分：车上负荷 60%、换乘负担 25%、绕行 15%，合成 0–100 的压力指数。"
+            "这是基于线级月客流的相对指标，不是官方满载率，也不能反映分时拥挤。基于全量线网，不受侧边栏筛选影响。"
+        )
+        station_options = sorted(stops["stop_name"].astype(str).unique().tolist())
+        default_origin = "犀浦" if "犀浦" in station_options else station_options[0]
+        default_destination = "金融城" if "金融城" in station_options else station_options[-1]
+        pick_a, pick_b = st.columns(2)
+        origin = pick_a.selectbox(
+            "起点 A",
+            options=station_options,
+            index=station_options.index(default_origin),
+            key="pressure_origin",
+        )
+        destination = pick_b.selectbox(
+            "终点 B",
+            options=station_options,
+            index=station_options.index(default_destination),
+            key="pressure_destination",
+        )
+        st.caption(
+            "可以试试：犀浦 → 金融城（1 次换乘）、龙泉驿 → 金融城（2 次换乘）、"
+            "双流机场2航站楼 → 天府广场（以低负荷线路为主），对比指数差异。"
+        )
+
+        intensity_map, fallback_intensity, max_intensity = line_load_intensities(monthly, line_meta)
+        if origin == destination:
+            st.info("起点和终点相同，换一个终点站再看。")
+        else:
+            route = shortest_transit_route(stops, segments, origin, destination)
+            if route is None:
+                st.warning("这两个站之间没有找到连通的线路。")
+            else:
+                pressure = commute_pressure_index(
+                    route, intensity_map, fallback_intensity, max_intensity
+                )
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    f"通勤压力指数 · {pressure['level']}", f"{pressure['score']:.0f} / 100"
+                )
+                m2.metric("车上负荷分（0–100）", f"{pressure['load_score']:.0f}")
+                m3.metric("换乘次数", f"{route['transfer_count']} 次")
+                m4.metric("绕行系数（实乘 ÷ 直线）", f"{pressure['detour_ratio']:.2f}×")
+                st.caption(
+                    f"口径：线路客流强度按乘距加权 {pressure['path_intensity']:.2f} 万人次/公里·日；"
+                    f"换乘负担分 {pressure['transfer_score']:.0f}；"
+                    f"实乘 {route['total_km']:.1f} 公里、直线 {route['straight_km']:.1f} 公里；"
+                    f"预计 {route['total_min']:.0f} 分钟（含换乘）。"
+                )
+
+                score_df = pd.DataFrame(
+                    {
+                        "维度": ["车上负荷（60%）", "换乘负担（25%）", "绕行（15%）"],
+                        "得分": [
+                            pressure["load_score"],
+                            pressure["transfer_score"],
+                            pressure["detour_score"],
+                        ],
+                    }
+                )
+                score_chart = (
+                    alt.Chart(score_df)
+                    .mark_bar()
+                    .encode(
+                        y=alt.Y("维度:N", sort=None, title=None),
+                        x=alt.X(
+                            "得分:Q",
+                            title="得分（0–100）",
+                            scale=alt.Scale(domain=[0, 100]),
+                        ),
+                        color=alt.Color(
+                            "维度:N",
+                            legend=None,
+                            scale=alt.Scale(
+                                domain=["车上负荷（60%）", "换乘负担（25%）", "绕行（15%）"],
+                                range=["#d95f0e", "#2b8cbe", "#5f9e6e"],
+                            ),
+                        ),
+                        tooltip=["维度:N", alt.Tooltip("得分:Q", format=".1f")],
+                    )
+                    .properties(height=140)
+                )
+                st.altair_chart(score_chart, use_container_width=True)
+
+                legs_text = " → ".join(
+                    f"{leg['line']}（{leg['from']} → {leg['to']}，{leg['km']:.1f} 公里）"
+                    for leg in route["legs"]
+                )
+                transfer_text = "；".join(
+                    f"在 {event['station']} 换乘：{event['from']} → {event['to']}"
+                    for event in route["transfers"]
+                )
+                st.markdown(
+                    f"**路径**：{legs_text}。全程 {route['total_km']:.1f} 公里，约 {route['total_min']:.0f} 分钟"
+                    + (f"；{transfer_text}。" if transfer_text else "，全程不用换乘。")
+                )
+
+                leg_rows = []
+                for leg in route["legs"]:
+                    measured = intensity_map.get(leg["line"])
+                    leg_rows.append(
+                        {
+                            "线路": leg["line"],
+                            "上车站": leg["from"],
+                            "下车站": leg["to"],
+                            "乘距（公里）": round(leg["km"], 1),
+                            "线路客流强度": round(
+                                measured if measured is not None else fallback_intensity, 2
+                            ),
+                            "备注": "" if measured is not None else "无 2024 分线数据，按中位数暂代",
+                        }
+                    )
+                st.dataframe(
+                    pd.DataFrame(leg_rows), use_container_width=True, hide_index=True
+                )
+                st.caption(
+                    "线路客流强度 = 2024 年 1–4 月月日均客流 ÷ 官方线路里程（万人次/公里·日）；"
+                    "路径的车上负荷按各段乘距加权。"
+                )
+
+                if pressure["missing_lines"]:
+                    st.warning(
+                        f"路径经过 {'、'.join(pressure['missing_lines'])}：这些线路没有 2024 年 1–4 月的分线客流"
+                        f"（当时尚未开通或未纳入月报），车上负荷按有数据线路的中位数 {fallback_intensity:.2f} 暂代，"
+                        "指数只作示意。"
+                    )
+
+                with st.expander("这个指数怎么算、能说到哪一步"):
+                    st.markdown(
+                        f"- **路径选择**：把“站点 + 所在线路”当作状态，乘车按 {RIDE_SPEED_KMH:.0f} 公里/小时计时，"
+                        f"换一次线加 {TRANSFER_PENALTY_MIN:.0f} 分钟，取总时间最短的路径。\n"
+                        f"- **车上负荷分（0–100）**：路径各段线路客流强度按乘距加权，再除以全网最高线路强度"
+                        f"（1 号线 {max_intensity:.2f} 万人次/公里·日）。100 表示全程都坐 1 号线这种最忙的线。\n"
+                        "- **换乘负担分（0–100）**：0 次 0 分、1 次 40 分、2 次 70 分、3 次及以上 100 分。\n"
+                        "- **绕行分（0–100）**：实乘距离 ÷ 起终点直线距离；1.1 倍以内 0 分，2.0 倍及以上 100 分。\n"
+                        f"- **合成**：{PRESSURE_WEIGHTS['load']:.0%} 车上负荷 + {PRESSURE_WEIGHTS['transfer']:.0%} 换乘负担 "
+                        f"+ {PRESSURE_WEIGHTS['detour']:.0%} 绕行；<35 低、35–55 中等、55–70 较高、≥70 高。\n"
+                        "- **边界**：分线客流是第三方月报的 2024 年线级月均、不是分时断面，所以这个指数能比较"
+                        "“哪条路径相对更挤、更折腾”，不能回答“今天早高峰 8 点这一班挤不挤”；"
+                        "权重和分级是课程作业自定义的透明规则，不是官方标准。"
+                    )
 
     # ---------- 第三方整理数据：降级、不进入主图 ----------
     for candidate in ["line_ridership_supplement.csv", "ridership.csv"]:
