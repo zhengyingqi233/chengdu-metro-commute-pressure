@@ -262,6 +262,7 @@ def main():
         "load_sd": round(float(df.load.std()), 1),
         "detour_mean": round(float(df.detour.mean()), 1),
         "time_mean": round(float(df.time_min.mean()), 1),
+        "share_40_65": round(float(((df.score >= 40) & (df.score <= 65)).mean()), 4),
     }
     # 分位定级（与页面一致：P40 / P70 / P90）
     q40, q70, q90 = [float(df.score.quantile(q)) for q in (0.40, 0.70, 0.90)]
