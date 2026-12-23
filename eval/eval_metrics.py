@@ -263,20 +263,20 @@ def main():
         "detour_mean": round(float(df.detour.mean()), 1),
         "time_mean": round(float(df.time_min.mean()), 1),
     }
-    # 分位定级
-    q40, q75, q92 = [float(df.score.quantile(q)) for q in (0.40, 0.75, 0.92)]
+    # 分位定级（与页面一致：P40 / P70 / P90）
+    q40, q70, q90 = [float(df.score.quantile(q)) for q in (0.40, 0.70, 0.90)]
     def level_q(s):
         if s < q40:
             return "低"
-        if s < q75:
+        if s < q70:
             return "中等"
-        if s < q92:
+        if s < q90:
             return "较高"
         return "高"
     lv_base = df["score"].map(level_of)
     lv_q = df["score"].map(level_q)
     res["quantile_levels"] = {
-        "thresholds": {"p40": round(q40, 2), "p75": round(q75, 2), "p92": round(q92, 2)},
+        "thresholds": {"p40": round(q40, 2), "p70": round(q70, 2), "p90": round(q90, 2)},
         "counts": lv_q.value_counts().to_dict(),
         "agreement_with_fixed": round(float((lv_base == lv_q).mean()), 4),
     }
@@ -358,14 +358,22 @@ def main():
     daily = daily.copy()
     wk = {"周三", "周四", "周五", "周一", "周二"}
     daily["is_weekday"] = daily["weekday"].isin(wk)
+    daily["total"] = (
+        daily[["metro_ridership_wan", "suburban_rail_wan", "tram_wan"]].apply(pd.to_numeric, errors="coerce").sum(axis=1)
+    )
     res["daily"] = {
         "n_days": int(len(daily)),
         "dates": [str(x) for x in daily["date"]],
-        "weekday_mean": round(float(daily.loc[daily.is_weekday, "metro_ridership_wan"].mean()), 2),
-        "weekend_mean": round(float(daily.loc[~daily.is_weekday, "metro_ridership_wan"].mean()), 2),
-        "overall_mean": round(float(daily["metro_ridership_wan"].mean()), 2),
-        "max_day": daily.loc[daily["metro_ridership_wan"].idxmax(), ["date", "metro_ridership_wan"]].to_dict(),
-        "min_day": daily.loc[daily["metro_ridership_wan"].idxmin(), ["date", "metro_ridership_wan"]].to_dict(),
+        "weekday_mean": round(float(daily.loc[daily.is_weekday, "total"].mean()), 2),
+        "weekend_mean": round(float(daily.loc[~daily.is_weekday, "total"].mean()), 2),
+        "overall_mean": round(float(daily["total"].mean()), 2),
+        "metro_only_overall": round(float(daily["metro_ridership_wan"].mean()), 2),
+        "max_day": daily.loc[daily["total"].idxmax(), ["date", "total"]].to_dict(),
+        "min_day": daily.loc[daily["total"].idxmin(), ["date", "total"]].to_dict(),
+        "rows": [
+            {"date": str(d["date"]), "weekday": str(d["weekday"]), "total": round(float(d["total"]), 2)}
+            for _, d in daily.iterrows()
+        ],
     }
 
     # 6) 分线月报核对
@@ -428,7 +436,8 @@ def main():
         ex.append({
             "origin": a, "dest": b, "total_km": round(total_km, 1), "straight_km": round(straight, 1),
             "transfers": tr, "load": round(load, 1), "tscore": tscore, "detour": round(det, 1),
-            "score": round(sc, 1), "level": level_of(sc),
+            "score": round(sc, 1),
+            "level": ("低" if sc < q40 else "中等" if sc < q70 else "较高" if sc < q90 else "高"),
             "legs": [(l, round(d / 1000, 1)) for l, d in segs][:8],
             "month_scores": [round(x, 1) for x in month_scores],
             "month_sd": round(sd, 2), "ci95_half": round(half, 2),

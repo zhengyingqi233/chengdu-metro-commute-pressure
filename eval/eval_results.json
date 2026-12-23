@@ -23,7 +23,7 @@
   "all_pairs": {
     "n_pairs": 132860,
     "n_origins": 365,
-    "elapsed_s": 2.2,
+    "elapsed_s": 2.4,
     "score_mean": 51.83,
     "score_sd": 15.02,
     "score_quantiles": {
@@ -61,16 +61,16 @@
   "quantile_levels": {
     "thresholds": {
       "p40": 48.2,
-      "p75": 63.04,
-      "p92": 71.28
+      "p70": 60.69,
+      "p90": 69.9
     },
     "counts": {
       "低": 53144,
-      "中等": 46500,
-      "较高": 22587,
-      "高": 10629
+      "中等": 39858,
+      "较高": 26571,
+      "高": 13287
     },
-    "agreement_with_fixed": 0.5069
+    "agreement_with_fixed": 0.573
   },
   "sensitivity": {
     "base_60_25_15": {
@@ -138,7 +138,7 @@
       "top10_overlap": 0.3501
     },
     "transfer_only": {
-      "spearman_vs_index": 0.3346,
+      "spearman_vs_index": 0.3347,
       "top10_overlap": 0.2917
     },
     "detour_only": {
@@ -174,17 +174,50 @@
       "2026-12-20",
       "2026-12-21"
     ],
-    "weekday_mean": 687.8,
-    "weekend_mean": 512.43,
-    "overall_mean": 629.35,
+    "weekday_mean": 694.45,
+    "weekend_mean": 519.63,
+    "overall_mean": 636.18,
+    "metro_only_overall": 629.35,
     "max_day": {
       "date": "2026-12-18",
-      "metro_ridership_wan": 744.6
+      "total": 752.73
     },
     "min_day": {
       "date": "2026-12-20",
-      "metro_ridership_wan": 485.23
-    }
+      "total": 492.48
+    },
+    "rows": [
+      {
+        "date": "2026-12-16",
+        "weekday": "周三",
+        "total": 682.36
+      },
+      {
+        "date": "2026-12-17",
+        "weekday": "周四",
+        "total": 664.61
+      },
+      {
+        "date": "2026-12-18",
+        "weekday": "周五",
+        "total": 752.73
+      },
+      {
+        "date": "2026-12-19",
+        "weekday": "周六",
+        "total": 546.78
+      },
+      {
+        "date": "2026-12-20",
+        "weekday": "周日",
+        "total": 492.48
+      },
+      {
+        "date": "2026-12-21",
+        "weekday": "周一",
+        "total": 678.11
+      }
+    ]
   },
   "monthly_check": [
     {
@@ -339,7 +372,7 @@
       "tscore": 0.0,
       "detour": 0.0,
       "score": 60.0,
-      "level": "较高",
+      "level": "中等",
       "legs": [
         [
           "1号线",
@@ -379,7 +412,7 @@
       "tscore": 70.0,
       "detour": 11.8,
       "score": 40.6,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "10号线",
@@ -547,7 +580,7 @@
       "tscore": 0.0,
       "detour": 0.0,
       "score": 35.3,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "30号线",
@@ -639,7 +672,7 @@
       "tscore": 40.0,
       "detour": 22.3,
       "score": 39.2,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "19号线",
@@ -695,7 +728,7 @@
       "tscore": 70.0,
       "detour": 12.3,
       "score": 41.2,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "6号线",
@@ -751,7 +784,7 @@
       "tscore": 0.0,
       "detour": 0.0,
       "score": 57.2,
-      "level": "较高",
+      "level": "中等",
       "legs": [
         [
           "2号线",
@@ -843,7 +876,7 @@
       "tscore": 40.0,
       "detour": 39.3,
       "score": 58.3,
-      "level": "较高",
+      "level": "中等",
       "legs": [
         [
           "8号线",
@@ -1047,7 +1080,7 @@
       "tscore": 70.0,
       "detour": 11.7,
       "score": 45.8,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "17号线",
@@ -1215,7 +1248,7 @@
       "tscore": 40.0,
       "detour": 0.5,
       "score": 36.9,
-      "level": "中等",
+      "level": "低",
       "legs": [
         [
           "8号线",
@@ -1263,7 +1296,7 @@
     }
   ],
   "meta": {
-    "generated_at": "2026-12-23 09:59:42",
+    "generated_at": "2026-12-23 10:04:47",
     "sample_limit": 0
   }
 }
