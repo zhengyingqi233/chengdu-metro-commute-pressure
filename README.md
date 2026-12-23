@@ -118,6 +118,7 @@
 
 - 技术评估复算：`python eval/eval_metrics.py` → `eval/eval_results.json`（全量站对分布、权重敏感性、单指标基线、4 个月分线数据的置信区间）；
 - 报告配图：`python eval/make_figures.py` → `eval/figures/`；
+- 真实通勤样本（报告 5.2 节表 9、图 7）：`python eval/case_samples.py` → `eval/case_samples.csv`、`eval/case_samples.json`（本人返校 踏水桥→成都行政学院 69.6、同学返校 踏水桥→万盛 62.0、母亲早高峰上班 成渝立交→南熏大道 60.9，三例均为“较高”，接近 P70/P90 切点）；
 - 用户体验问卷：`展示材料/成都地铁通勤压力_用户体验问卷.docx`（对应报告 5.2 节，回收后填表）。
 
 
